@@ -13,6 +13,9 @@ test("recovery revalidates a cached PDF instead of replacing the restored conten
 }) => {
   await page.goto("/");
   await page.getByRole("button", { name: "体验示例教材" }).click();
+  await expect(page.getByRole("region", { name: "主阅读区" })).toBeVisible({
+    timeout: 30_000,
+  });
   await expect.poll(() => savedBookmarks(page)).toBe(0);
   const incoming = await page.evaluate(() =>
     JSON.parse(localStorage.getItem("pagewise-library")!),
