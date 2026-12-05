@@ -5,8 +5,10 @@ use std::{path::PathBuf, sync::Mutex};
 use tauri::Manager;
 use tauri_plugin_dialog::DialogExt;
 mod backups;
+mod ocr;
 mod updates;
 mod pdf_export;
+mod pdf_stream;
 mod open_files;
 #[cfg(target_os = "macos")]
 mod mac_menu;
@@ -121,6 +123,18 @@ async fn pick_pdf(app: tauri::AppHandle) -> Result<Option<String>, String> {
 }
 
 #[tauri::command]
+async fn pick_pdfs(app: tauri::AppHandle) -> Result<Vec<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some(files) = app.dialog().file().set_title("打开教材 PDF").add_filter("PDF", &["pdf"]).blocking_pick_files() else {
+            return Ok(vec![]);
+        };
+        files.into_iter()
+            .map(|p| p.into_path().map(|p| p.to_string_lossy().to_string()).map_err(|e| e.to_string()))
+            .collect()
+    }).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 async fn read_pdf(path: String) -> Result<tauri::ipc::Response, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let path = PathBuf::from(path);
@@ -147,7 +161,13 @@ async fn hide_reader_window(app: tauri::AppHandle) -> Result<(), String> {
 #[tauri::command]
 async fn export_text(app: tauri::AppHandle, content: String, name: String) -> Result<bool, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let ext = if name.ends_with(".json") { "json" } else { "md" };
+        let ext = if name.ends_with(".json") {
+            "json"
+        } else if name.ends_with(".html") {
+            "html"
+        } else {
+            "md"
+        };
         let picked = app.dialog().file().set_title("导出阅读资料").set_file_name(&name).add_filter("阅读资料", &[ext]).blocking_save_file();
         if let Some(file) = picked {
             let path = file.into_path().map_err(|e| e.to_string())?;
@@ -180,7 +200,7 @@ fn main() {
             app.manage(Store::open(&dir)?);
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![load_library, save_library, read_library_raw, list_library_backups, read_library_backup, create_library_backup, restore_library, pick_pdf, read_pdf, finish_quit, hide_reader_window, open_files::take_pending_pdf, export_text, pdf_export::export_pdf,
+        .invoke_handler(tauri::generate_handler![load_library, save_library, read_library_raw, list_library_backups, read_library_backup, create_library_backup, restore_library, pick_pdf, pick_pdfs, read_pdf, pdf_stream::inspect_pdf, pdf_stream::read_pdf_range, ocr::ocr_capability, ocr::recognize_image_text, finish_quit, hide_reader_window, open_files::take_pending_pdf, export_text, pdf_export::export_pdf,
             updates::update_preferences, updates::set_auto_updates, updates::check_for_update, updates::download_update, updates::install_update])
         .build(tauri::generate_context!())
         .expect("Rhine Archive could not start")

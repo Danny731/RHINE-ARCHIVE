@@ -11,6 +11,7 @@ import {
   deleteCollection,
   nameCollection,
   removeFromShelf,
+  renameBook,
   restoreToShelf,
   setCollectionBooks,
 } from "./shelf";
@@ -168,5 +169,13 @@ describe("collections and reversible shelf removal", () => {
       validateLibrary({ ...lib, books: [{ ...lib.books[0], removedAt: -1 }] }),
     ).toThrow();
     expect(lib).toEqual(oldLibrary());
+  });
+  it("renames a book safely and rejects empty or overly long titles", () => {
+    const lib = oldLibrary();
+    const renamed = renameBook(lib, "pdf-id", "  线性代数精读  ");
+    expect(renamed.books[0].title).toBe("线性代数精读");
+    expect(renamed.books[0].marks).toEqual(lib.books[0].marks);
+    expect(() => renameBook(lib, "pdf-id", "   ")).toThrow();
+    expect(() => renameBook(lib, "pdf-id", "x".repeat(201))).toThrow();
   });
 });

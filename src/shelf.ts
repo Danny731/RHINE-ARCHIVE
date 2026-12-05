@@ -109,3 +109,16 @@ export function restoreToShelf(library: Library, bookId: string): Library {
     ),
   };
 }
+export function renameBook(
+  library: Library,
+  bookId: string,
+  value: string,
+): Library {
+  const title = value.trim();
+  if (!title || title.length > 200)
+    throw new Error("书籍名称需要 1–200 个字符。");
+  return {
+    ...library,
+    books: library.books.map((b) => (b.id === bookId ? { ...b, title } : b)),
+  };
+}

@@ -51,10 +51,23 @@ export function detectGutter(
   return best?.x;
 }
 
+export type OcrFallback = {
+  shouldOcrPage: (pageNumber: number) => boolean;
+  recognize: (
+    pageNumber: number,
+    viewport: {
+      width: number;
+      height: number;
+      convertToPdfPoint: (x: number, y: number) => number[];
+    },
+  ) => Promise<TocPage["lines"]>;
+};
+
 export async function extractPages(
   pdf: PDFDocumentProxy,
   signal: AbortSignal,
   onProgress: (p: Progress) => void,
+  ocrFallback?: OcrFallback,
 ): Promise<TocPage[]> {
   const pages: TocPage[] = [];
   let characters = 0;
@@ -174,13 +187,52 @@ export async function extractPages(
         });
       }
     }
+    let effectiveLines = lines;
+    let effectiveGutter = gutter;
+    if (!effectiveLines.length && ocrFallback?.shouldOcrPage(number)) {
+      onProgress({
+        done: number - 1,
+        total: pdf.numPages,
+        message: `正在离线 OCR 识别第 ${number} 页`,
+      });
+      const ocrLines = await ocrFallback
+        .recognize(number, viewport)
+        .catch((error) => {
+          checkCancelled(signal);
+          void error;
+          return [] as TocPage["lines"];
+        });
+      checkCancelled(signal);
+      if (ocrLines.length) {
+        effectiveGutter = detectGutter(
+          ocrLines.map((l) => ({
+            text: l.text,
+            x: l.x,
+            baseline: l.y + l.height,
+            font: l.fontSize,
+            width: l.width,
+          })),
+          viewport.width,
+        );
+        effectiveLines = ocrLines
+          .map((l) => ({
+            ...l,
+            column:
+              effectiveGutter !== undefined && l.x >= effectiveGutter ? 1 : 0,
+          }))
+          .sort(
+            (a, b) =>
+              (a.column ?? 0) - (b.column ?? 0) || a.y - b.y || a.x - b.x,
+          );
+      }
+    }
     // Multi-column reading order: group rows by their column start before parsing TOCs.
     pages.push({
       page: number,
       width: viewport.width,
       height: viewport.height,
-      lines,
-      gutter,
+      lines: effectiveLines,
+      gutter: effectiveGutter,
     });
     onProgress({
       done: number,

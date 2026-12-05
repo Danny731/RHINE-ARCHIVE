@@ -1,4 +1,9 @@
-import type { Book, ReadingPosition, ViewMode } from "./model";
+import {
+  isValidPosition,
+  type Book,
+  type ReadingPosition,
+  type ViewMode,
+} from "./model";
 
 export type ReaderTab = {
   id: string;
@@ -244,27 +249,16 @@ export function validateWorkspace(
     assigned = new Set<string>();
   const stringId = (s: unknown): s is string =>
     typeof s === "string" && !!s && s.length <= 100;
-  const validPosition = (p: ReadingPosition, total: number) =>
-    p &&
-    Number.isInteger(p.page) &&
-    p.page >= 1 &&
-    p.page <= total &&
-    Number.isFinite(p.offset) &&
-    p.offset >= 0 &&
-    p.offset <= 1 &&
-    Number.isFinite(p.zoom) &&
-    (p.zoom === 0 || (p.zoom >= 0.25 && p.zoom <= 3)) &&
-    [0, 90, 180, 270].includes(p.rotation);
   for (const t of w.tabs) {
     if (!t || !stringId(t.id) || ids.has(t.id)) return fail();
     const book = books.find((b) => b.id === t.bookId);
     if (
       !book ||
-      !validPosition(t.position, book.pages) ||
+      !isValidPosition(t.position, book.pages) ||
       !["continuous", "single", "spread"].includes(t.mode) ||
       !Array.isArray(t.history) ||
       t.history.length > 100 ||
-      t.history.some((p) => !validPosition(p, book.pages)) ||
+      t.history.some((p) => !isValidPosition(p, book.pages)) ||
       typeof t.query !== "string" ||
       t.query.length > 10000
     )

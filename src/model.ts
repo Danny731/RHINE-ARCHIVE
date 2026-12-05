@@ -4,6 +4,9 @@ import { validateInk, type InkStroke } from "./ink";
 
 export type ViewMode = "continuous" | "single" | "spread";
 export type ToolMode = "select" | "highlight" | "area" | "pen" | "eraser";
+export const HIGHLIGHT_COLORS = ["yellow", "green", "blue", "red"] as const;
+export type HighlightColor = (typeof HIGHLIGHT_COLORS)[number];
+export type FitMode = "width" | "page";
 export type PdfRect = [number, number, number, number];
 export type Mark = {
   id: string;
@@ -13,6 +16,7 @@ export type Mark = {
   quote: string;
   note: string;
   created: number;
+  color?: HighlightColor;
 };
 export type Bookmark = { id: string; page: number; title: string };
 export type ReadingPosition = {
@@ -20,6 +24,13 @@ export type ReadingPosition = {
   offset: number;
   zoom: number;
   rotation: number;
+  fit?: FitMode;
+};
+export type MarginCrop = {
+  top: number;
+  right: number;
+  bottom: number;
+  left: number;
 };
 export type Book = {
   id: string;
@@ -32,6 +43,8 @@ export type Book = {
   secondary: ReadingPosition;
   mode: ViewMode;
   split: boolean;
+  spreadCover?: boolean;
+  marginCrop?: MarginCrop;
   pageOffset: number;
   bookmarks: Bookmark[];
   marks: Mark[];
@@ -65,6 +78,28 @@ export const initialPosition = (): ReadingPosition => ({
 export function clampPage(page: number, total: number) {
   return Math.min(total, Math.max(1, Math.round(page) || 1));
 }
+export function spreadPages(
+  page: number,
+  total: number,
+  coverAlone = false,
+): number[] {
+  if (!coverAlone) return [page, ...(page < total ? [page + 1] : [])];
+  if (page <= 1) return [1];
+  const left = page % 2 === 0 ? page : page - 1;
+  return [left, ...(left + 1 <= total ? [left + 1] : [])];
+}
+export function stepSpreadPage(
+  page: number,
+  delta: -1 | 1,
+  total: number,
+  coverAlone = false,
+): number {
+  if (!coverAlone) return clampPage(page + delta * 2, total);
+  if (page <= 1) return delta > 0 ? clampPage(2, total) : 1;
+  const left = page % 2 === 0 ? page : page - 1;
+  if (delta > 0) return clampPage(left + 2, total);
+  return left <= 2 ? 1 : left - 2;
+}
 export function printedPage(
   page: number,
   offset: number,
@@ -93,7 +128,10 @@ export function resolvePage(
 function finite(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value);
 }
-function validPosition(v: unknown, pages: number): boolean {
+export function isValidPosition(
+  v: unknown,
+  pages: number,
+): v is ReadingPosition {
   if (!v || typeof v !== "object") return false;
   const p = v as ReadingPosition;
   return (
@@ -105,7 +143,18 @@ function validPosition(v: unknown, pages: number): boolean {
     p.offset <= 1 &&
     finite(p.zoom) &&
     (p.zoom === 0 || (p.zoom >= 0.25 && p.zoom <= 3)) &&
-    [0, 90, 180, 270].includes(p.rotation)
+    [0, 90, 180, 270].includes(p.rotation) &&
+    (p.fit === undefined || p.fit === "width" || p.fit === "page")
+  );
+}
+function isValidMarginCrop(v: unknown): v is MarginCrop {
+  if (!v || typeof v !== "object") return false;
+  const c = v as MarginCrop;
+  const edges = [c.top, c.right, c.bottom, c.left];
+  return (
+    edges.every((n) => finite(n) && n >= 0 && n <= 0.35) &&
+    c.left + c.right <= 0.6 &&
+    c.top + c.bottom <= 0.6
   );
 }
 export function validateLibrary(value: unknown): Library {
@@ -131,16 +180,23 @@ export function validateLibrary(value: unknown): Library {
       !Number.isInteger(book.pages) ||
       book.pages < 1 ||
       !finite(book.opened) ||
-      !validPosition(book.position, book.pages) ||
-      !validPosition(book.secondary, book.pages) ||
+      !isValidPosition(book.position, book.pages) ||
+      !isValidPosition(book.secondary, book.pages) ||
       !["continuous", "single", "spread"].includes(book.mode) ||
       typeof book.split !== "boolean" ||
+      (book.spreadCover !== undefined &&
+        typeof book.spreadCover !== "boolean") ||
       !Number.isInteger(book.pageOffset) ||
       !Array.isArray(book.bookmarks) ||
       !Array.isArray(book.marks)
     )
       throw new Error("备份中的书籍记录损坏");
     ids.add(book.id);
+    if (
+      book.marginCrop !== undefined &&
+      !isValidMarginCrop(book.marginCrop)
+    )
+      throw new Error("备份中的白边裁切设置无效");
     if (
       book.coverPage !== undefined &&
       (!Number.isInteger(book.coverPage) ||
@@ -179,6 +235,7 @@ export function validateLibrary(value: unknown): Library {
         m.page < 1 ||
         m.page > book.pages ||
         !["highlight", "area", "note"].includes(m.kind) ||
+        (m.color !== undefined && !HIGHLIGHT_COLORS.includes(m.color)) ||
         typeof m.quote !== "string" ||
         typeof m.note !== "string" ||
         !finite(m.created) ||
@@ -241,6 +298,7 @@ export function mergeLibraries(current: Library, incoming: Library): Library {
             tocDraft: old.tocDraft || b.tocDraft,
             previousToc: old.previousToc || b.previousToc,
             coverPage: old.coverPage ?? b.coverPage,
+            marginCrop: old.marginCrop ?? b.marginCrop,
             // A backup must not silently unhide books removed on this device.
             removedAt: old.removedAt,
             ...(old.inkStrokes !== undefined || b.inkStrokes !== undefined

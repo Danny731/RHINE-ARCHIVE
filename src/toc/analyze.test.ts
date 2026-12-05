@@ -2,6 +2,9 @@ import { describe, expect, it } from "vitest";
 import { analyzePages, headingLevel, parsePrintedPage } from "./analyze";
 import {
   emptyToc,
+  insertTocNodeByPage,
+  moveTocNode,
+  sortTocNodesByPage,
   validateToc,
   type TocLine,
   type TocNode,
@@ -290,5 +293,38 @@ describe("directory persistence and backup compatibility", () => {
       },
     );
     expect(merged.books[0].generatedToc?.nodes[0].title).toBe("我修改的章节");
+  });
+  it("inserts, moves and sorts TOC nodes by target page while keeping unresolved items anchored", () => {
+    const mk = (
+      id: string,
+      page: number | null,
+      parentId: string | null = null,
+    ): TocNode => ({
+      ...node,
+      id,
+      parentId,
+      title: id,
+      target: page === null ? null : { page },
+      review: page === null ? "unresolved" : "verified",
+    });
+    const base = [mk("ch1", 2), mk("s1", 5, "ch1"), mk("ch2", 10)];
+    const inserted = insertTocNodeByPage(base, mk("ch1b", 6));
+    expect(inserted.map((n) => n.id)).toEqual(["ch1", "s1", "ch1b", "ch2"]);
+
+    const moved = moveTocNode(inserted, "ch1b", -1);
+    expect(
+      moved.filter((n) => n.parentId === null).map((n) => n.id),
+    ).toEqual(["ch1b", "ch1", "ch2"]);
+
+    const unsorted = [
+      mk("ch3", 12),
+      mk("ch1", 2),
+      mk("u1", null),
+      mk("s2", 4, "ch1"),
+      mk("s1", 3, "ch1"),
+    ];
+    const sorted = sortTocNodesByPage(unsorted);
+    expect(sorted.map((n) => n.id)).toEqual(["ch1", "s1", "s2", "u1", "ch3"]);
+    validateToc({ ...emptyToc(signature), nodes: sorted }, 20);
   });
 });

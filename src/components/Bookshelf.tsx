@@ -1,17 +1,19 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { ArrowUpRight, BookOpen, FolderPlus, Search, X } from "lucide-react";
-import type { Book, Library } from "../model";
+import type { Book, Library, Mark } from "../model";
 import {
   assignBook,
   deleteCollection,
   nameCollection,
   removeFromShelf,
+  renameBook,
   restoreToShelf,
   setCollectionBooks,
 } from "../shelf";
 import "../shelf.css";
 import { BRAND_NAME } from "../branding";
 import BookCover from "./BookCover";
+import NotesCenter from "./NotesCenter";
 
 function ShelfDialog({
   title,
@@ -49,13 +51,14 @@ function ShelfDialog({
 type Dialog =
   | { kind: "create" | "rename"; id: string }
   | { kind: "delete"; id: string }
-  | { kind: "assign" | "remove"; bookId: string }
+  | { kind: "assign" | "remove" | "rename-book"; bookId: string }
   | { kind: "members"; id: string };
 
 export default function Bookshelf({
   library,
   onChange,
   onOpen,
+  onOpenMark,
   onChooseFile,
   disabled,
   view,
@@ -66,6 +69,7 @@ export default function Bookshelf({
   library: Library;
   onChange: (change: (library: Library) => Library) => void;
   onOpen: (book: Book) => void;
+  onOpenMark?: (book: Book, mark: Mark) => void;
   onChooseFile: (collectionId?: string) => void;
   disabled: boolean;
   view: string;
@@ -87,6 +91,7 @@ export default function Bookshelf({
   const collections = library.collections || [];
   const active = library.books.filter((b) => b.removedAt === undefined);
   const removed = library.books.filter((b) => b.removedAt !== undefined);
+  const allMarksCount = active.reduce((sum, b) => sum + b.marks.length, 0);
   const activeIds = new Set(active.map((b) => b.id));
   const collection = collections.find((c) => `collection:${c.id}` === view);
   const actualView =
@@ -131,7 +136,11 @@ export default function Bookshelf({
     setError("");
     setDialog(next);
     setName(
-      "id" in next ? collections.find((c) => c.id === next.id)?.name || "" : "",
+      next.kind === "rename-book"
+        ? library.books.find((b) => b.id === next.bookId)?.title || ""
+        : "id" in next
+          ? collections.find((c) => c.id === next.id)?.name || ""
+          : "",
     );
     setSelected(
       next.kind === "assign"
@@ -170,6 +179,12 @@ export default function Bookshelf({
           >
             未分类{" "}
             <span>{active.filter((b) => !classified.has(b.id)).length}</span>
+          </button>
+          <button
+            aria-pressed={actualView === "notes"}
+            onClick={() => switchView("notes")}
+          >
+            全部标注 <span>{allMarksCount}</span>
           </button>
           <div className="rail-section">COLLECTIONS / 合集</div>
           {collections.map((c, index) => (
@@ -248,7 +263,30 @@ export default function Bookshelf({
             <ArrowUpRight size={19} />
           </button>
         </div>
-        <div className="shelf-controls">
+        {actualView === "notes" ? (
+          <NotesCenter
+            library={library}
+            disabled={disabled}
+            onOpenMark={onOpenMark}
+            onUpdateMark={(bookId, markId, patch) =>
+              onChange((lib) => ({
+                ...lib,
+                books: lib.books.map((b) =>
+                  b.id === bookId
+                    ? {
+                        ...b,
+                        marks: b.marks.map((m) =>
+                          m.id === markId ? { ...m, ...patch } : m,
+                        ),
+                      }
+                    : b,
+                ),
+              }))
+            }
+          />
+        ) : (
+          <>
+            <div className="shelf-controls">
           <h3>
             {collection?.name ||
               (actualView === "removed"
@@ -436,6 +474,15 @@ export default function Bookshelf({
                       >
                         加入 / 管理合集
                       </button>
+                      <button
+                        className="text-button"
+                        disabled={disabled}
+                        onClick={() =>
+                          openDialog({ kind: "rename-book", bookId: book.id })
+                        }
+                      >
+                        重命名书籍
+                      </button>
                       {collection && (
                         <button
                           className="text-button"
@@ -514,14 +561,17 @@ export default function Bookshelf({
             )}
           </div>
         )}
-        <div className="archive-catalog-footer">
-          <span>
-            {books.length} / {members.length} 份资料 <small>DOCUMENTS</small>
-          </span>
-          <button className="text-button" onClick={onDemo}>
-            体验示例教材 <ArrowUpRight size={14} />
-          </button>
-        </div>
+            <div className="archive-catalog-footer">
+              <span>
+                {books.length} / {members.length} 份资料{" "}
+                <small>DOCUMENTS</small>
+              </span>
+              <button className="text-button" onClick={onDemo}>
+                体验示例教材 <ArrowUpRight size={14} />
+              </button>
+            </div>
+          </>
+        )}
       </div>
       {dialog && (
         <ShelfDialog
@@ -531,13 +581,15 @@ export default function Bookshelf({
               ? "新建合集"
               : dialog.kind === "rename"
                 ? "重命名合集"
-                : dialog.kind === "delete"
-                  ? "删除合集"
-                  : dialog.kind === "remove"
-                    ? "从书架移除"
-                    : dialog.kind === "members"
-                      ? "管理合集书籍"
-                      : "管理书籍合集"
+                : dialog.kind === "rename-book"
+                  ? "重命名书籍"
+                  : dialog.kind === "delete"
+                    ? "删除合集"
+                    : dialog.kind === "remove"
+                      ? "从书架移除"
+                      : dialog.kind === "members"
+                        ? "管理合集书籍"
+                        : "管理书籍合集"
           }
           close={close}
         >
@@ -554,6 +606,14 @@ export default function Bookshelf({
                 }
                 onChange((lib) => nameCollection(lib, dialog.id, name));
                 switchView(`collection:${dialog.id}`);
+              } else if (dialog.kind === "rename-book") {
+                try {
+                  renameBook(library, dialog.bookId, name);
+                } catch (err) {
+                  setError((err as Error).message);
+                  return;
+                }
+                onChange((lib) => renameBook(lib, dialog.bookId, name));
               } else if (dialog.kind === "delete") {
                 onChange((lib) => deleteCollection(lib, dialog.id));
                 switchView("all");
@@ -582,6 +642,22 @@ export default function Bookshelf({
                   value={name}
                   maxLength={60}
                   placeholder="例如：机器人学、考研数学"
+                  onChange={(event) => {
+                    setName(event.target.value);
+                    setError("");
+                  }}
+                />
+              </label>
+            )}
+            {dialog.kind === "rename-book" && (
+              <label className="collection-name">
+                书籍名称
+                <input
+                  autoFocus
+                  aria-label="书籍名称"
+                  value={name}
+                  maxLength={200}
+                  placeholder="输入新的书籍名称"
                   onChange={(event) => {
                     setName(event.target.value);
                     setError("");

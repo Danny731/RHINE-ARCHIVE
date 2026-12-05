@@ -3,6 +3,8 @@ import {
   applyInkChange,
   hitsStroke,
   InkHistory,
+  smoothInkPoints,
+  snapLineEnd,
   validateInk,
   type InkStroke,
 } from "./ink";
@@ -103,6 +105,42 @@ describe("handwriting and legacy data", () => {
       expect(() => validateInk([{ ...stroke, ...patch }], 2)).toThrow();
     }
     expect(() => validateInk([stroke, stroke], 2)).toThrow();
+    expect(() => validateInk([{ ...stroke, opacity: 0 }], 2)).toThrow();
+    expect(() => validateInk([{ ...stroke, opacity: 1.5 }], 2)).toThrow();
+    validateInk([{ ...stroke, opacity: 0.35 }], 2);
+  });
+  it("smooths noisy strokes while preserving endpoints, sharp corners and axis-snapped lines", () => {
+    const collinear = smoothInkPoints([
+      [0, 0],
+      [10, 0],
+      [20, 0],
+    ]);
+    expect(collinear).toEqual([
+      [0, 0],
+      [10, 0],
+      [20, 0],
+    ]);
+    const corner = smoothInkPoints([
+      [0, 0],
+      [10, 0],
+      [0, 10],
+    ]);
+    expect(corner).toEqual([
+      [0, 0],
+      [10, 0],
+      [0, 10],
+    ]);
+    const smoothed = smoothInkPoints([
+      [0, 0],
+      [10, 10],
+      [20, 0],
+    ]);
+    expect(smoothed[0]).toEqual([0, 0]);
+    expect(smoothed[2]).toEqual([20, 0]);
+    expect(smoothed[1]).toEqual([10, 6]);
+    expect(snapLineEnd([10, 20], [110, 23])).toEqual([110, 20]);
+    expect(snapLineEnd([10, 20], [12, 120])).toEqual([10, 120]);
+    expect(snapLineEnd([10, 20], [60, 70])).toEqual([60, 70]);
   });
   it("erases across sparse pointer events, thick lines and single dots without hitting distant parallel lines", () => {
     expect(hitsStroke(stroke, [50, 0], [50, 60], 0)).toBe(true);
@@ -184,5 +222,46 @@ describe("PDF handwriting copy", () => {
     await expect(exportInkPdf(await doc.save(), [stroke])).rejects.toThrow(
       "加密 PDF",
     );
+  });
+  it("exports translucent highlighter strokes and highlight/area marks into the copy", async () => {
+    const original = await PDFDocument.create();
+    original.addPage([400, 500]);
+    const bytes = await original.save();
+    const result = await exportInkPdf(
+      bytes,
+      [{ ...stroke, opacity: 0.35, width: 12 }],
+      [
+        {
+          id: "h1",
+          page: 1,
+          kind: "highlight",
+          color: "blue",
+          rects: [[40, 100, 180, 120]],
+          quote: "test",
+          note: "",
+          created: 1,
+        },
+        {
+          id: "a1",
+          page: 1,
+          kind: "area",
+          rects: [[40, 200, 180, 260]],
+          quote: "",
+          note: "",
+          created: 2,
+        },
+      ],
+    );
+    const copy = await PDFDocument.load(result);
+    const page = copy.getPage(0);
+    expect(page.node.Resources()?.get(PDFName.of("ExtGState"))).toBeDefined();
+    const contents = page.node.Contents() as PDFArray;
+    const operators = Array.from({ length: contents.size() }, (_, i) =>
+      new TextDecoder().decode(
+        decodePDFRawStream(contents.lookup(i, PDFRawStream)).decode(),
+      ),
+    ).join("\n");
+    expect(operators).toContain(" gs");
+    expect(operators).toContain("20 30 m");
   });
 });

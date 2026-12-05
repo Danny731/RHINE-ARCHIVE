@@ -1,5 +1,5 @@
-import { Download, Eraser, Redo2, Undo2 } from "lucide-react";
-import type { PenStyle } from "../ink";
+import { Download, Eraser, Highlighter, Redo2, Undo2 } from "lucide-react";
+import { INK_PRESET_COLORS, type PenStyle } from "../ink";
 import type { ToolMode } from "../model";
 import { primaryKey } from "../platform";
 
@@ -30,6 +30,19 @@ export default function InkToolbar({
 }) {
   return (
     <div className="ink-toolbar" role="toolbar" aria-label="手写批注工具">
+      <div className="ink-swatches" role="group" aria-label="常用笔色">
+        {INK_PRESET_COLORS.map((color) => (
+          <button
+            key={color}
+            type="button"
+            className={`ink-swatch ${pen.color.toLowerCase() === color.toLowerCase() ? "active" : ""}`}
+            style={{ backgroundColor: color }}
+            aria-label={`预设笔色 ${color}`}
+            aria-pressed={pen.color.toLowerCase() === color.toLowerCase()}
+            onClick={() => onPen({ ...pen, color })}
+          />
+        ))}
+      </div>
       <label>
         笔色
         <input
@@ -50,8 +63,26 @@ export default function InkToolbar({
           <option value="2">标准 · 2</option>
           <option value="4">粗 · 4</option>
           <option value="8">特粗 · 8</option>
+          <option value="12">荧光 · 12</option>
         </select>
       </label>
+      <button
+        className={`tool-button ${tool !== "eraser" && pen.highlighter ? "active" : ""}`}
+        aria-pressed={!!pen.highlighter}
+        title="切换半透明荧光笔"
+        onClick={() => {
+          const next = !pen.highlighter;
+          onPen({
+            ...pen,
+            highlighter: next,
+            width: next && pen.width < 8 ? 12 : pen.width,
+          });
+          onTool("pen");
+        }}
+      >
+        <Highlighter size={15} />
+        荧光笔
+      </button>
       <button
         className={`tool-button ${tool === "eraser" ? "active" : ""}`}
         aria-pressed={tool === "eraser"}
@@ -82,7 +113,7 @@ export default function InkToolbar({
       <span className="ink-hint">
         {tool === "eraser"
           ? "划过笔迹可整笔擦除"
-          : "用鼠标或触控笔书写 · Esc 返回选择"}{" "}
+          : "按住 Shift 画直线 · Esc 返回选择"}{" "}
         · {count} 笔
       </span>
       <button

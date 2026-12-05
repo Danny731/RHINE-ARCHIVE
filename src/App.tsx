@@ -10,8 +10,12 @@ import {
   Bookmark,
   Check,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   Columns2,
   Download,
+  FileCode2,
+  FileOutput,
   FileText,
   Highlighter,
   History,
@@ -25,9 +29,11 @@ import {
   PanelLeftOpen,
   PanelRightClose,
   PanelRightOpen,
+  Pencil,
   PenLine,
   Plus,
   Scan,
+  ScanText,
   Search,
   Settings2,
   ShieldCheck,
@@ -37,6 +43,7 @@ import {
   X,
 } from "lucide-react";
 import Reader, { Thumbnails } from "./Reader";
+import AreaSnippet from "./components/AreaSnippet";
 import InkToolbar from "./components/InkToolbar";
 import {
   InkHistory,
@@ -80,11 +87,14 @@ import type { TocTarget } from "./toc/types";
 import {
   clampPage,
   emptyLibrary,
+  HIGHLIGHT_COLORS,
   initialPosition,
   mergeLibraries,
   printedPage,
+  stepSpreadPage,
   validateLibrary,
   type Book,
+  type HighlightColor,
   type Library,
   type Mark,
   type PdfRect,
@@ -98,14 +108,31 @@ import {
   exportPdf,
   loadLibrary,
   pickPdf,
+  pickPdfs,
   readPdf,
   saveLibrary,
   restoreLibrary,
   readStoredLibrary,
   createBackup,
 } from "./storage";
-import { cachePageSizes, loadPdf, outlineOf } from "./pdf";
+import {
+  cachePageSizes,
+  loadPdf,
+  outlineOf,
+  resolveDesktopPdfSource,
+  type PdfStreamSource,
+} from "./pdf";
+import {
+  buildMarkdownNotes,
+  buildRichNotesHtml,
+  collectAreaImagesForExport,
+} from "./export-notes";
+import { renderAreaDataUrl } from "./area-render";
+import { recognizeDataUrl } from "./ocr";
+import { normalizeMarginCrop } from "./margin-crop";
+import { PRESET_TAGS, toggleNoteTag } from "./notes-center";
 import { readPdfText } from "./pdf-text";
+import { searchPageItems } from "./search";
 import { useDocumentPool, type PasswordRequest } from "./useDocumentPool";
 import WorkspaceView, {
   type WorkspaceAction,
@@ -124,7 +151,8 @@ import {
   type ReaderTab,
 } from "./workspace";
 
-type SearchResult = { page: number; text: string };
+type SearchResult = { page: number; text: string; count: number };
+type SearchMatch = { page: number; indexOnPage: number };
 type LeftTab = "outline" | "bookmarks" | "search" | "pages";
 const uid = () => crypto.randomUUID();
 const cleanName = (s: string) => s.replace(/[<>:"/\\|?*\x00-\x1f]/g, "_");
@@ -193,7 +221,10 @@ export default function App() {
   const openEpoch = useRef(openRequest);
   openEpoch.current = openRequest;
   const closing = useRef(false);
-  const [toast, setToast] = useState("");
+  const [toast, setToast] = useState<{
+    text: string;
+    action?: { label: string; run: () => void };
+  } | null>(null);
   const toastTimer = useRef<ReturnType<typeof setTimeout> | undefined>(
     undefined,
   );
@@ -215,6 +246,8 @@ export default function App() {
   const setQuery = (query: string) => {
     if (activeTab) modifyTab(activeTab.id, (t) => ({ ...t, query }));
   };
+  const [searchMatchTicket, setSearchMatchTicket] = useState(0);
+  const [ocrBusyId, setOcrBusyId] = useState<string | null>(null);
   const [searchStates, setSearchStates] = useState<
     Record<
       string,
@@ -223,41 +256,50 @@ export default function App() {
         done: boolean;
         progress: number;
         results: SearchResult[];
+        matches: SearchMatch[];
+        totalMatches: number;
+        activeMatch: number;
+        searchedQuery: string;
       }
     >
   >({});
-  const searchState = searchStates[activeTab?.id || ""] || {
+  const emptySearchState = {
     searching: false,
     done: false,
     progress: 0,
-    results: [],
+    results: [] as SearchResult[],
+    matches: [] as SearchMatch[],
+    totalMatches: 0,
+    activeMatch: -1,
+    searchedQuery: "",
   };
+  const searchState = searchStates[activeTab?.id || ""] || emptySearchState;
   const {
     searching,
     done: searchDone,
     progress: searchProgress,
     results,
+    matches: searchMatches,
+    totalMatches,
+    activeMatch,
+    searchedQuery,
   } = searchState;
   const patchSearch = (patch: Partial<typeof searchState>) => {
     const id = activeTab?.id || "";
     setSearchStates((old) => ({
       ...old,
       [id]: {
-        ...(old[id] || {
-          searching: false,
-          done: false,
-          progress: 0,
-          results: [],
-        }),
+        ...(old[id] || emptySearchState),
         ...patch,
       },
     }));
   };
   const setSearching = (searching: boolean) => patchSearch({ searching });
-  const setSearchDone = (done: boolean) => patchSearch({ done });
-  const setSearchProgress = (progress: number) => patchSearch({ progress });
-  const setResults = (results: SearchResult[]) => patchSearch({ results });
   const [focusedMark, setFocusedMark] = useState<string | null>(null);
+  const [editingBookmark, setEditingBookmark] = useState<{
+    id: string;
+    title: string;
+  } | null>(null);
   const noteDraft = activeTab?.draft?.text || "";
   const setNoteDraft = (text: string) => {
     if (activeTab)
@@ -312,11 +354,11 @@ export default function App() {
   };
   const [password, setPassword] = useState("");
   const searchEpoch = useRef(0);
-  const textCaches = useRef(new Map<string, Map<number, string>>());
+  const textCaches = useRef(new Map<string, Map<number, string[]>>());
   const textCache = {
     current:
       textCaches.current.get(activeTab?.bookId || "") ||
-      new Map<number, string>(),
+      new Map<number, string[]>(),
   };
   if (activeTab) textCaches.current.set(activeTab.bookId, textCache.current);
   const visibleIds = workspace.home
@@ -406,11 +448,17 @@ export default function App() {
         ),
       }));
   }, [pool.documents]);
-  const notify = useCallback((message: string) => {
-    setToast(message);
-    if (toastTimer.current) clearTimeout(toastTimer.current);
-    toastTimer.current = setTimeout(() => setToast(""), 4500);
-  }, []);
+  const notify = useCallback(
+    (message: string, action?: { label: string; run: () => void }) => {
+      setToast({ text: message, action });
+      if (toastTimer.current) clearTimeout(toastTimer.current);
+      toastTimer.current = setTimeout(
+        () => setToast(null),
+        action ? 7000 : 4500,
+      );
+    },
+    [],
+  );
 
   function updateLibrary(fn: (l: Library) => Library) {
     if (recoveryBusy.current) return;
@@ -500,6 +548,7 @@ export default function App() {
   }
   useEffect(() => {
     searchEpoch.current++;
+    setEditingBookmark(null);
     setSearchStates((old) =>
       Object.fromEntries(
         Object.entries(old).map(([id, s]) => [id, { ...s, searching: false }]),
@@ -555,7 +604,7 @@ export default function App() {
   }, [library.dark]);
 
   async function openData(
-    data: Uint8Array,
+    sourceInput: Uint8Array | (PdfStreamSource & { signature: string }),
     title: string,
     path?: string,
     file?: Blob,
@@ -568,9 +617,15 @@ export default function App() {
       setBusy("");
       return;
     }
-    if (data.byteLength > 512 * 1024 * 1024) {
+    const isStream = !(sourceInput instanceof Uint8Array);
+    if (!isStream && sourceInput.byteLength > 512 * 1024 * 1024) {
       setBusy("");
       notify("当前版本支持 512 MB 以内的 PDF");
+      return;
+    }
+    if (isStream && sourceInput.size > 2 * 1024 * 1024 * 1024) {
+      setBusy("");
+      notify("当前版本支持 2 GB 以内的 PDF");
       return;
     }
     const targetGroup =
@@ -581,15 +636,26 @@ export default function App() {
     setBusy("正在打开教材…");
     if (loadingTask.current)
       await loadingTask.current.destroy().catch(() => {});
-    const signature = await documentSignature(data);
+    const signature = isStream
+      ? sourceInput.signature
+      : await documentSignature(sourceInput);
     if (token !== loadToken.current) return;
     const reusable = Object.entries(pool.documents).find(
       ([id, doc]) =>
         doc.signature === signature && (!expectedId || id === expectedId),
     )?.[1];
-    const task = reusable ? null : loadPdf(data);
-    // Reopening a live document reuses its worker; release the newly read bytes.
-    if (reusable) data = new Uint8Array(0);
+    const task = reusable
+      ? null
+      : loadPdf(
+          isStream
+            ? {
+                path: sourceInput.path,
+                size: sourceInput.size,
+                initialData: sourceInput.initialData,
+              }
+            : sourceInput,
+        );
+    // Reopening a live document reuses its worker; release any in-memory bytes.
     loadingTask.current = task;
     if (task)
       task.onPassword = (update: (p: string) => void, reason: number) => {
@@ -730,6 +796,159 @@ export default function App() {
       }
     }
   }
+  async function importBookQuietly(
+    sourceInput: Uint8Array | (PdfStreamSource & { signature: string }),
+    title: string,
+    path?: string,
+    file?: Blob,
+    collectionId?: string,
+  ) {
+    const isStream = !(sourceInput instanceof Uint8Array);
+    if (!isStream && sourceInput.byteLength > 512 * 1024 * 1024)
+      throw new Error("当前版本支持 512 MB 以内的 PDF");
+    const signature = isStream
+      ? sourceInput.signature
+      : await documentSignature(sourceInput);
+    const task = loadPdf(
+      isStream
+        ? {
+            path: sourceInput.path,
+            size: sourceInput.size,
+            initialData: sourceInput.initialData,
+          }
+        : sourceInput,
+    );
+    try {
+      const doc = await task.promise;
+      const meta = await doc.getMetadata().catch(() => null);
+      const fingerprint = doc.fingerprints[0] || doc.fingerprints[1];
+      if (!fingerprint) throw new Error("无法识别文件指纹");
+      const { id, existing } = identifyBook(
+        libraryRef.current,
+        fingerprint,
+        signature,
+        doc.numPages,
+      );
+      const info = meta?.info as { Title?: string } | undefined;
+      const name = title || info?.Title || "未命名教材";
+      const next: Book = existing
+        ? {
+            ...existing,
+            removedAt: undefined,
+            documentSignature: signature,
+            path: path || existing.path,
+            pages: doc.numPages,
+            opened: Date.now(),
+            position: {
+              ...existing.position,
+              page: clampPage(existing.position.page, doc.numPages),
+            },
+            secondary: {
+              ...existing.secondary,
+              page: clampPage(existing.secondary.page, doc.numPages),
+            },
+          }
+        : {
+            id,
+            documentSignature: signature,
+            title: name.replace(/\.pdf$/i, ""),
+            path,
+            source: "file",
+            pages: doc.numPages,
+            opened: Date.now(),
+            position: initialPosition(),
+            secondary: {
+              ...initialPosition(),
+              page: Math.min(doc.numPages, 2),
+            },
+            mode: "continuous",
+            split: false,
+            pageOffset: 0,
+            bookmarks: [],
+            marks: [],
+          };
+      if (file && !desktop) {
+        await cacheFile(id, file).catch(() => {});
+      }
+      updateLibrary((l) =>
+        addToCollection(
+          {
+            ...l,
+            books: [next, ...l.books.filter((b) => b.id !== id)],
+          },
+          collectionId,
+          id,
+        ),
+      );
+    } finally {
+      await task.destroy().catch(() => {});
+    }
+  }
+  async function readStreamSource(path: string) {
+    const resolved = await resolveDesktopPdfSource(path, documentSignature);
+    return resolved.source instanceof Uint8Array
+      ? resolved.source
+      : { ...resolved.source, signature: resolved.signature };
+  }
+  async function openBatchPaths(paths: string[], collectionId?: string) {
+    if (outlineEditingRef.current) {
+      notify("请先完成或取消目录编辑/生成，再打开文件。");
+      return;
+    }
+    let imported = 0;
+    for (let i = 0; i < paths.length - 1; i++) {
+      setBusy(`正在导入教材 (${i + 1}/${paths.length})…`);
+      try {
+        const p = paths[i];
+        await importBookQuietly(
+          await readStreamSource(p),
+          p.split(/[\\/]/).pop() || "",
+          p,
+          undefined,
+          collectionId,
+        );
+        imported++;
+      } catch {
+        // Keep importing remaining files if one entry fails.
+      }
+    }
+    await openPath(paths[paths.length - 1], undefined, collectionId);
+    if (imported > 0) notify(`已批量导入 ${imported + 1} 本 PDF`);
+  }
+  async function openBatchFiles(files: File[], collectionId?: string) {
+    if (outlineEditingRef.current) {
+      notify("请先完成或取消目录编辑/生成，再打开文件。");
+      return;
+    }
+    const pdfs = files.filter((f) => f.name.toLowerCase().endsWith(".pdf"));
+    if (!pdfs.length) {
+      notify("请选择 PDF 文件");
+      return;
+    }
+    if (pdfs.length === 1) {
+      await openFile(pdfs[0], undefined, collectionId);
+      return;
+    }
+    let imported = 0;
+    for (let i = 0; i < pdfs.length - 1; i++) {
+      const f = pdfs[i];
+      setBusy(`正在导入教材 (${i + 1}/${pdfs.length})…`);
+      try {
+        await importBookQuietly(
+          new Uint8Array(await f.arrayBuffer()),
+          f.name,
+          undefined,
+          f,
+          collectionId,
+        );
+        imported++;
+      } catch {
+        // Continue with remaining files.
+      }
+    }
+    await openFile(pdfs[pdfs.length - 1], undefined, collectionId);
+    if (imported > 0) notify(`已批量导入 ${imported + 1} 本 PDF`);
+  }
   async function openPath(
     path: string,
     expected?: Book,
@@ -738,7 +957,7 @@ export default function App() {
     setBusy("正在读取文件…");
     try {
       await openData(
-        await readPdf(path),
+        await readStreamSource(path),
         path.split(/[\\/]/).pop() || "",
         path,
         undefined,
@@ -757,9 +976,10 @@ export default function App() {
     importCollectionId.current = collectionId;
     if (desktop) {
       try {
-        const path = await pickPdf();
+        const paths = await pickPdfs();
         importCollectionId.current = undefined;
-        if (path) await openPath(path, undefined, collectionId);
+        if (paths.length === 1) await openPath(paths[0], undefined, collectionId);
+        else if (paths.length > 1) await openBatchPaths(paths, collectionId);
         else openingGroup.current = undefined;
       } catch (e) {
         notify(String(e));
@@ -838,6 +1058,53 @@ export default function App() {
       notify(String(error));
     }
   }
+  async function reopenAtMark(targetBook: Book, mark: Mark) {
+    if (outlineEditing) {
+      notify("请先完成或取消目录编辑/生成。");
+      return;
+    }
+    try {
+      const opened = openReaderTab(
+        workspaceRef.current,
+        targetBook,
+        uid(),
+        openingGroup.current || workspaceRef.current.activeGroupId || uid(),
+      );
+      openingGroup.current = undefined;
+      const targetTab = activeReaderTab(opened);
+      const next = targetTab
+        ? {
+            ...opened,
+            tabs: opened.tabs.map((t) =>
+              t.id === targetTab.id
+                ? {
+                    ...t,
+                    position: {
+                      ...t.position,
+                      page: clampPage(mark.page, targetBook.pages),
+                      offset: 0,
+                    },
+                  }
+                : t,
+            ),
+          }
+        : opened;
+      updateLibrary((l) => ({
+        ...l,
+        workspace: next,
+        books: l.books.map((book) =>
+          book.id === targetBook.id
+            ? { ...book, removedAt: undefined, opened: Date.now() }
+            : book,
+        ),
+      }));
+      if (targetTab) bumpJump(targetTab.id);
+      setRight(true);
+      setFocusedMark(mark.id);
+    } catch (error) {
+      notify(String(error));
+    }
+  }
   async function relocateBook() {
     if (!missingBook) return;
     importCollectionId.current = undefined;
@@ -877,8 +1144,9 @@ export default function App() {
       else if (event.payload.type === "leave") setDragging(false);
       else if (event.payload.type === "drop") {
         setDragging(false);
-        const path = event.payload.paths.find((p) => /\.pdf$/i.test(p));
-        if (path) void openPath(path);
+        const paths = event.payload.paths.filter((p) => /\.pdf$/i.test(p));
+        if (paths.length === 1) void openPath(paths[0]);
+        else if (paths.length > 1) void openBatchPaths(paths);
         else notify("请拖入 PDF 文件");
       }
     });
@@ -1023,23 +1291,77 @@ export default function App() {
     };
   }, [storageError, initialized, notify]);
 
-  function navigateTab(id: string, page: number, remember = true) {
+  function navigateTab(
+    id: string,
+    page: number,
+    remember = true,
+    offset = 0,
+  ) {
     const tab = workspaceRef.current.tabs.find((t) => t.id === id);
     const book = libraryRef.current.books.find((b) => b.id === tab?.bookId);
     if (!tab || !book) return;
+    const clampedOffset = Math.max(0, Math.min(1, offset));
     modifyTab(id, (t) => ({
       ...t,
-      position: { ...t.position, page: clampPage(page, book.pages), offset: 0 },
+      position: {
+        ...t.position,
+        page: clampPage(page, book.pages),
+        offset: clampedOffset,
+      },
       history: remember ? [...t.history.slice(-99), t.position] : t.history,
     }));
     bumpJump(id);
   }
-  function navigate(page: number, secondary = false, remember = true) {
+  function navigate(
+    page: number,
+    secondary = false,
+    remember = true,
+    offset = 0,
+  ) {
     const target =
       secondary && otherTab?.bookId === activeTab?.bookId
         ? otherTab
         : activeTab;
-    if (target) navigateTab(target.id, page, remember);
+    if (target) navigateTab(target.id, page, remember, offset);
+  }
+  function jumpToSplit(sourceTabId: string, page: number, offset = 0) {
+    const w = workspaceRef.current;
+    const sourceTab = w.tabs.find((t) => t.id === sourceTabId);
+    const sourceBook = libraryRef.current.books.find(
+      (b) => b.id === sourceTab?.bookId,
+    );
+    if (!sourceTab || !sourceBook) return;
+    const targetPage = clampPage(page, sourceBook.pages);
+    const clampedOffset = Math.max(0, Math.min(1, offset));
+    const sourceGroup = w.groups.find((g) => g.tabs.includes(sourceTabId));
+    const otherGroup = w.groups.find((g) => g.id !== sourceGroup?.id);
+    const existingOther = otherGroup
+      ? w.tabs.find((t) => t.id === otherGroup.activeTabId)
+      : undefined;
+    if (existingOther && existingOther.bookId === sourceBook.id) {
+      navigateTab(existingOther.id, targetPage, true, clampedOffset);
+      return;
+    }
+    window.dispatchEvent(new Event("rhine-archive:flush-position"));
+    const nextPosition = {
+      ...sourceTab.position,
+      page: targetPage,
+      offset: clampedOffset,
+    };
+    try {
+      const next = splitReaderTab(
+        workspaceRef.current,
+        sourceTabId,
+        "horizontal",
+        true,
+        nextPosition,
+      );
+      modifyWorkspace(() => next);
+      const createdId = next.tabs.at(-1)?.id;
+      if (createdId) bumpJump(createdId);
+    } catch (error) {
+      notify(String(error));
+    }
   }
   function back() {
     if (!activeTab?.history.length) return;
@@ -1128,22 +1450,29 @@ export default function App() {
     const change = inkHistory.current.take(id, redo);
     if (change) changeInk(id, change, false);
   }
-  async function exportHandwriting() {
+  async function exportHandwriting(includeMarks = false) {
     if (!pdf || !book || busy) return;
     const source = pdf,
       strokes = [...(book.inkStrokes || [])],
+      marks = includeMarks ? [...book.marks] : [],
       title = book.title;
-    setBusy("正在生成手写 PDF 副本…");
+    setBusy(includeMarks ? "正在生成批注 PDF 副本…" : "正在生成手写 PDF 副本…");
     try {
       const { exportInkPdf } = await import("./export-ink");
-      const bytes = await exportInkPdf(await source.getData(), strokes);
+      const rawBytes =
+        desktop && book.path ? await readPdf(book.path) : await source.getData();
+      const bytes = await exportInkPdf(rawBytes, strokes, marks);
       if (
         await exportPdf(
           bytes,
-          `${cleanName(title.replace(/\.pdf$/i, ""))}-手写.pdf`,
+          `${cleanName(title.replace(/\.pdf$/i, ""))}-${includeMarks ? "批注" : "手写"}.pdf`,
         )
       )
-        notify("已导出手写 PDF 副本，原文件未改动。");
+        notify(
+          includeMarks
+            ? "已导出批注 PDF 副本，原文件未改动。"
+            : "已导出手写 PDF 副本，原文件未改动。",
+        );
     } catch (error) {
       notify(
         `导出失败：${error instanceof Error ? error.message : String(error)}`,
@@ -1158,6 +1487,8 @@ export default function App() {
     rects: PdfRect[],
     quote: string,
     kind: "highlight" | "area",
+    color?: HighlightColor,
+    openNotes = true,
   ) {
     const mark: Mark = {
       id: uid(),
@@ -1166,6 +1497,7 @@ export default function App() {
       quote,
       note: "",
       kind,
+      ...(color && color !== "yellow" ? { color } : {}),
       created: Date.now(),
     };
     const target = workspaceRef.current.tabs.find((t) => t.id === tabId);
@@ -1178,8 +1510,38 @@ export default function App() {
       workspace: selectReaderTab(l.workspace!, tabId),
     }));
     setFocusedMark(mark.id);
-    setRight(true);
+    if (openNotes) setRight(true);
     if (kind === "area") setTool("select");
+  }
+  async function navigateToMark(m: Mark) {
+    const doc = pdfRef.current,
+      t = activeTabRef.current;
+    if (!m.rects.length || !doc || !t) {
+      navigate(m.page);
+      return;
+    }
+    try {
+      const page = await doc.getPage(m.page);
+      const viewport = page.getViewport({
+        scale: 1,
+        rotation: (page.rotate + t.position.rotation) % 360,
+      });
+      const r = m.rects[0];
+      const [, y1] = viewport.convertToViewportPoint(r[0], r[1]);
+      const [, y2] = viewport.convertToViewportPoint(r[2], r[3]);
+      const offset = Math.max(
+        0,
+        Math.min(1, Math.min(y1, y2) / viewport.height - 0.08),
+      );
+      modifyTab(t.id, (tab) => ({
+        ...tab,
+        history: [...tab.history.slice(-99), tab.position],
+        position: { ...tab.position, page: m.page, offset },
+      }));
+      bumpJump(t.id);
+    } catch {
+      navigate(m.page);
+    }
   }
   function addNote() {
     if (!noteDraft.trim() || !book) return;
@@ -1211,51 +1573,72 @@ export default function App() {
         50,
       );
   }, [focusedMark, right]);
+  function jumpToSearchMatch(index: number, list = searchMatches) {
+    if (!list.length) return;
+    const wrapped = ((index % list.length) + list.length) % list.length;
+    patchSearch({ activeMatch: wrapped });
+    setSearchMatchTicket((n) => n + 1);
+    navigate(list[wrapped].page);
+  }
   async function runSearch() {
-    if (!pdf || !query.trim()) return;
+    const trimmed = query.trim();
+    if (!pdf || !trimmed) return;
     const epoch = ++searchEpoch.current;
     const target = pdf;
-    const q = query.trim().toLocaleLowerCase();
-    setResults([]);
-    setSearching(true);
-    setSearchDone(false);
-    setSearchProgress(0);
-    let found: SearchResult[] = [];
+    patchSearch({
+      searching: true,
+      done: false,
+      progress: 0,
+      results: [],
+      matches: [],
+      totalMatches: 0,
+      activeMatch: -1,
+      searchedQuery: trimmed,
+    });
+    const found: SearchResult[] = [];
+    const matches: SearchMatch[] = [];
     try {
       for (let page = 1; page <= target.numPages; page++) {
         if (epoch !== searchEpoch.current) return;
-        let content = textCache.current.get(page);
-        if (content === undefined) {
+        let items = textCache.current.get(page);
+        if (items === undefined) {
           const p = await target.getPage(page);
           const text = await readPdfText(p);
-          content = text.items
+          items = text.items
             .map((item) =>
               "str" in item
-                ? item.str + ("hasEOL" in item && item.hasEOL ? "\n" : " ")
+                ? item.str + ("hasEOL" in item && item.hasEOL ? "\n" : "")
                 : "",
             )
-            .join("");
+            .filter(Boolean);
           if (epoch !== searchEpoch.current) return;
-          textCache.current.set(page, content);
+          textCache.current.set(page, items);
         }
-        const index = content.toLocaleLowerCase().indexOf(q);
-        if (index >= 0)
-          found.push({
-            page,
-            text:
-              (index > 45 ? "…" : "") +
-              content.slice(Math.max(0, index - 45), index + q.length + 110) +
-              (index + q.length + 110 < content.length ? "…" : ""),
-          });
+        const hit = searchPageItems(items, trimmed);
+        if (hit.count > 0) {
+          found.push({ page, text: hit.snippet, count: hit.count });
+          for (let i = 0; i < hit.count; i++) {
+            matches.push({ page, indexOnPage: i });
+          }
+        }
         if (page % 8 === 0 || page === target.numPages) {
-          setResults([...found]);
-          setSearchProgress(Math.round((page / target.numPages) * 100));
+          patchSearch({
+            results: [...found],
+            matches: [...matches],
+            totalMatches: matches.length,
+            progress: Math.round((page / target.numPages) * 100),
+          });
           await new Promise((r) => setTimeout(r, 0));
         }
       }
       if (epoch === searchEpoch.current) {
-        setResults(found);
-        setSearchDone(true);
+        patchSearch({
+          results: found,
+          matches,
+          totalMatches: matches.length,
+          activeMatch: -1,
+          done: true,
+        });
       }
     } catch {
       if (epoch === searchEpoch.current)
@@ -1367,21 +1750,60 @@ export default function App() {
   }
   async function exportNotes() {
     if (!book) return;
-    const body =
-      `# ${book.title}\n\n` +
-      book.marks
-        .slice()
-        .sort((a, b) => a.page - b.page)
-        .map(
-          (m) =>
-            `## 第 ${printedPage(m.page, book.pageOffset, labels)} 页（文件第 ${m.page} 页）\n\n${m.quote ? "> " + m.quote.replace(/\n/g, "\n> ") + "\n\n" : ""}${m.kind === "area" ? "[区域标注，坐标保存在 JSON 备份中]\n\n" : ""}${m.note || "（无附注）"}\n`,
-        )
-        .join("\n");
+    const body = buildMarkdownNotes(book, labels);
     try {
       if (await exportText(body, `${cleanName(book.title)}-笔记.md`))
         notify("笔记已导出");
     } catch (e) {
       notify(`导出失败：${String(e)}`);
+    }
+  }
+  async function exportRichNotes() {
+    if (!book) return;
+    try {
+      const areaImages = await collectAreaImagesForExport(pdf, book.marks);
+      const html = buildRichNotesHtml(book, labels, areaImages);
+      if (await exportText(html, `${cleanName(book.title)}-笔记.html`))
+        notify("HTML 笔记已导出");
+    } catch (e) {
+      notify(`导出失败：${String(e)}`);
+    }
+  }
+  async function ocrAreaMark(mark: Mark) {
+    if (!desktop) {
+      notify("系统离线 OCR 仅在桌面端（macOS / Windows）可用。");
+      return;
+    }
+    if (!pdf || !book || !mark.rects[0]) return;
+    setOcrBusyId(mark.id);
+    try {
+      const dataUrl = await renderAreaDataUrl(pdf, mark.page, mark.rects[0], {
+        rotation: book.position.rotation,
+        maxWidth: 1200,
+        maxHeight: 800,
+        priority: 1,
+      });
+      if (!dataUrl) throw new Error("无法截取框选区域图像");
+      const result = await recognizeDataUrl(dataUrl);
+      const text = result.text.trim();
+      if (!text) {
+        notify("未在框选区域中识别到清晰文字。");
+        return;
+      }
+      updateBook((b) => ({
+        ...b,
+        marks: b.marks.map((item) =>
+          item.id === mark.id ? { ...item, quote: text } : item,
+        ),
+      }));
+      void navigator.clipboard?.writeText(text).catch(() => {});
+      notify("已离线识别区域文字并写入摘录");
+    } catch (error) {
+      notify(
+        `OCR 识别失败：${error instanceof Error ? error.message : String(error)}`,
+      );
+    } finally {
+      setOcrBusyId((curr) => (curr === mark.id ? null : curr));
     }
   }
   function goHome() {
@@ -1510,10 +1932,23 @@ export default function App() {
         back();
       } else if (e.key === "ArrowRight" || e.key === "PageDown") {
         e.preventDefault();
-        navigate(book.position.page + (book.mode === "spread" ? 2 : 1));
+        navigate(
+          book.mode === "spread"
+            ? stepSpreadPage(book.position.page, 1, book.pages, book.spreadCover)
+            : book.position.page + 1,
+        );
       } else if (e.key === "ArrowLeft" || e.key === "PageUp") {
         e.preventDefault();
-        navigate(book.position.page - (book.mode === "spread" ? 2 : 1));
+        navigate(
+          book.mode === "spread"
+            ? stepSpreadPage(
+                book.position.page,
+                -1,
+                book.pages,
+                book.spreadCover,
+              )
+            : book.position.page - 1,
+        );
       } else if (e.key === "Escape") {
         setTool("select");
         setSettings(false);
@@ -1544,24 +1979,28 @@ export default function App() {
       onDrop={(e) => {
         e.preventDefault();
         setDragging(false);
-        if (!desktop && e.dataTransfer.files[0])
-          void openFile(e.dataTransfer.files[0]);
+        if (!desktop && e.dataTransfer.files.length)
+          void openBatchFiles([...e.dataTransfer.files]);
       }}
     >
       <input
         ref={fileInput}
         className="hidden"
         type="file"
+        multiple
         accept="application/pdf,.pdf"
         aria-label="选择 PDF 文件"
         onChange={(e) => {
-          const f = e.target.files?.[0];
+          const files = [...(e.target.files || [])];
           e.target.value = "";
           const expectedId = relinkId.current;
           const collectionId = importCollectionId.current;
           relinkId.current = undefined;
           importCollectionId.current = undefined;
-          if (f) void openFile(f, expectedId, collectionId);
+          if (!files.length) return;
+          if (expectedId || files.length === 1)
+            void openFile(files[0], expectedId, collectionId);
+          else void openBatchFiles(files, collectionId);
         }}
       />
       <input
@@ -1614,6 +2053,9 @@ export default function App() {
               library={library}
               onChange={updateLibrary}
               onOpen={(book) => void reopen(book)}
+              onOpenMark={(targetBook, mark) =>
+                void reopenAtMark(targetBook, mark)
+              }
               onChooseFile={(collectionId) => void chooseFile(collectionId)}
               disabled={storageError || !initialized}
               view={shelfView}
@@ -1913,25 +2355,94 @@ export default function App() {
                         .sort((a, b) => a.page - b.page)
                         .map((b) => (
                           <div className="bookmark-row" key={b.id}>
-                            <button onClick={() => navigate(b.page)}>
-                              <Bookmark size={14} />
-                              <span>{b.title}</span>
-                              <small>{b.page}</small>
-                            </button>
-                            <button
-                              className="icon-button delete-button"
-                              aria-label={`删除书签 ${b.title}`}
-                              onClick={() =>
-                                updateBook((old) => ({
-                                  ...old,
-                                  bookmarks: old.bookmarks.filter(
-                                    (m) => m.id !== b.id,
-                                  ),
-                                }))
-                              }
-                            >
-                              <X size={13} />
-                            </button>
+                            {editingBookmark?.id === b.id ? (
+                              <form
+                                className="bookmark-edit-form"
+                                onSubmit={(e) => {
+                                  e.preventDefault();
+                                  const nextTitle =
+                                    editingBookmark.title.trim();
+                                  if (!nextTitle) {
+                                    notify("书签名称不能为空");
+                                    return;
+                                  }
+                                  updateBook((old) => ({
+                                    ...old,
+                                    bookmarks: old.bookmarks.map((m) =>
+                                      m.id === b.id
+                                        ? { ...m, title: nextTitle }
+                                        : m,
+                                    ),
+                                  }));
+                                  setEditingBookmark(null);
+                                }}
+                              >
+                                <input
+                                  autoFocus
+                                  aria-label="书签名称"
+                                  maxLength={200}
+                                  value={editingBookmark.title}
+                                  onChange={(e) =>
+                                    setEditingBookmark({
+                                      id: b.id,
+                                      title: e.target.value,
+                                    })
+                                  }
+                                />
+                                <button
+                                  type="submit"
+                                  className="icon-button"
+                                  aria-label="保存书签名称"
+                                  title="保存"
+                                >
+                                  <Check size={13} />
+                                </button>
+                                <button
+                                  type="button"
+                                  className="icon-button"
+                                  aria-label="取消重命名书签"
+                                  title="取消"
+                                  onClick={() => setEditingBookmark(null)}
+                                >
+                                  <X size={13} />
+                                </button>
+                              </form>
+                            ) : (
+                              <>
+                                <button onClick={() => navigate(b.page)}>
+                                  <Bookmark size={14} />
+                                  <span>{b.title}</span>
+                                  <small>{b.page}</small>
+                                </button>
+                                <button
+                                  className="icon-button"
+                                  aria-label={`重命名书签 ${b.title}`}
+                                  title="重命名书签"
+                                  onClick={() =>
+                                    setEditingBookmark({
+                                      id: b.id,
+                                      title: b.title,
+                                    })
+                                  }
+                                >
+                                  <Pencil size={12} />
+                                </button>
+                                <button
+                                  className="icon-button delete-button"
+                                  aria-label={`删除书签 ${b.title}`}
+                                  onClick={() =>
+                                    updateBook((old) => ({
+                                      ...old,
+                                      bookmarks: old.bookmarks.filter(
+                                        (m) => m.id !== b.id,
+                                      ),
+                                    }))
+                                  }
+                                >
+                                  <X size={13} />
+                                </button>
+                              </>
+                            )}
                           </div>
                         ))
                     ) : (
@@ -1949,7 +2460,17 @@ export default function App() {
                       className="search-form"
                       onSubmit={(e) => {
                         e.preventDefault();
-                        void runSearch();
+                        if (
+                          searchDone &&
+                          query.trim() === searchedQuery &&
+                          searchMatches.length > 0
+                        ) {
+                          jumpToSearchMatch(
+                            activeMatch < 0 ? 0 : activeMatch + 1,
+                          );
+                        } else {
+                          void runSearch();
+                        }
                       }}
                     >
                       <Search size={16} />
@@ -1960,10 +2481,32 @@ export default function App() {
                         value={query}
                         onChange={(e) => {
                           searchEpoch.current++;
-                          setSearching(false);
-                          setSearchDone(false);
-                          setResults([]);
+                          patchSearch({
+                            searching: false,
+                            done: false,
+                            results: [],
+                            matches: [],
+                            totalMatches: 0,
+                            activeMatch: -1,
+                            searchedQuery: "",
+                          });
                           setQuery(e.target.value);
+                        }}
+                        onKeyDown={(e) => {
+                          if (
+                            e.key === "Enter" &&
+                            e.shiftKey &&
+                            searchDone &&
+                            query.trim() === searchedQuery &&
+                            searchMatches.length > 0
+                          ) {
+                            e.preventDefault();
+                            jumpToSearchMatch(
+                              activeMatch <= 0
+                                ? searchMatches.length - 1
+                                : activeMatch - 1,
+                            );
+                          }
                         }}
                       />
                       <button type="submit" aria-label="开始搜索">
@@ -1985,19 +2528,77 @@ export default function App() {
                       </div>
                     ) : (
                       <div className="sidebar-caption">
-                        {searchDone
-                          ? `${results.length} 个页面包含结果`
-                          : "输入关键词，按 Enter 搜索"}
+                        {searchDone ? (
+                          results.length ? (
+                            <>
+                              <span>
+                                {results.length} 个页面 · 共 {totalMatches} 处
+                              </span>
+                              <div className="search-nav">
+                                <span>
+                                  {activeMatch >= 0
+                                    ? `${activeMatch + 1}/${totalMatches}`
+                                    : `-/${totalMatches}`}
+                                </span>
+                                <button
+                                  type="button"
+                                  className="icon-button"
+                                  aria-label="上一处匹配"
+                                  title="上一处匹配（Shift + Enter）"
+                                  onClick={() =>
+                                    jumpToSearchMatch(
+                                      activeMatch <= 0
+                                        ? searchMatches.length - 1
+                                        : activeMatch - 1,
+                                    )
+                                  }
+                                >
+                                  <ChevronLeft size={14} />
+                                </button>
+                                <button
+                                  type="button"
+                                  className="icon-button"
+                                  aria-label="下一处匹配"
+                                  title="下一处匹配（Enter）"
+                                  onClick={() =>
+                                    jumpToSearchMatch(
+                                      activeMatch < 0 ? 0 : activeMatch + 1,
+                                    )
+                                  }
+                                >
+                                  <ChevronRight size={14} />
+                                </button>
+                              </div>
+                            </>
+                          ) : (
+                            "0 个页面包含结果"
+                          )
+                        ) : (
+                          "输入关键词，按 Enter 搜索"
+                        )}
                       </div>
                     )}
                     {results.map((r) => (
                       <button
-                        className="search-result"
+                        className={`search-result ${
+                          searchMatches[activeMatch]?.page === r.page
+                            ? "active"
+                            : ""
+                        }`}
                         key={r.page}
-                        onClick={() => navigate(r.page)}
+                        onClick={() => {
+                          const firstIdx = searchMatches.findIndex(
+                            (m) => m.page === r.page,
+                          );
+                          if (firstIdx >= 0) jumpToSearchMatch(firstIdx);
+                          else navigate(r.page);
+                        }}
                       >
                         <span>
                           第 {printedPage(r.page, book.pageOffset, labels)} 页
+                          {r.count > 1 && (
+                            <em className="search-count">{r.count} 处</em>
+                          )}
                         </span>
                         <p>{r.text}</p>
                       </button>
@@ -2101,6 +2702,42 @@ export default function App() {
                     labels={document.labels}
                     pageOffset={stored.pageOffset}
                     search={readerTab.query}
+                    activeSearchMatch={
+                      activeTab?.id === readerTab.id &&
+                      activeMatch >= 0 &&
+                      searchMatches[activeMatch]
+                        ? {
+                            ...searchMatches[activeMatch],
+                            ticket: searchMatchTicket,
+                          }
+                        : null
+                    }
+                    spreadCover={!!stored.spreadCover}
+                    onToggleSpreadCover={() =>
+                      updateLibrary((l) => ({
+                        ...l,
+                        books: l.books.map((b) =>
+                          b.id === stored.id
+                            ? { ...b, spreadCover: !b.spreadCover }
+                            : b,
+                        ),
+                      }))
+                    }
+                    marginCrop={stored.marginCrop}
+                    onMarginCrop={(crop) => {
+                      const nextCrop = normalizeMarginCrop(crop);
+                      updateLibrary((l) => ({
+                        ...l,
+                        books: l.books.map((b) => {
+                          if (b.id !== stored.id) return b;
+                          if (!nextCrop) {
+                            const { marginCrop: _, ...rest } = b;
+                            return rest;
+                          }
+                          return { ...b, marginCrop: nextCrop };
+                        }),
+                      }));
+                    }}
                     jumpTicket={jumps[readerTab.id] || 0}
                     secondary={index === 1}
                     keyboardZoomActive={
@@ -2114,9 +2751,22 @@ export default function App() {
                     onPosition={(position) =>
                       modifyTab(readerTab.id, (t) => ({ ...t, position }))
                     }
-                    onNavigate={(page) => navigateTab(readerTab.id, page)}
-                    onMark={(page, rects, quote, kind) =>
-                      addMark(readerTab.id, page, rects, quote, kind)
+                    onNavigate={(page, offset) =>
+                      navigateTab(readerTab.id, page, true, offset)
+                    }
+                    onJumpSplit={(page, offset) =>
+                      jumpToSplit(readerTab.id, page, offset)
+                    }
+                    onMark={(page, rects, quote, kind, color, openNotes) =>
+                      addMark(
+                        readerTab.id,
+                        page,
+                        rects,
+                        quote,
+                        kind,
+                        color,
+                        openNotes,
+                      )
                     }
                     onFocusMark={(id) => {
                       activate();
@@ -2136,13 +2786,37 @@ export default function App() {
                     <MessageSquare size={17} />
                     标注与笔记<span>{book.marks.length}</span>
                   </h2>
-                  <button
-                    className="icon-button"
-                    title="导出 Markdown 笔记"
-                    onClick={() => void exportNotes()}
-                  >
-                    <Download size={16} />
-                  </button>
+                  <div className="notes-heading-actions">
+                    <button
+                      className="icon-button"
+                      title="导出批注 PDF 副本"
+                      aria-label="导出批注 PDF 副本"
+                      disabled={
+                        !pdf ||
+                        !!busy ||
+                        (!(book.inkStrokes?.length || 0) &&
+                          !book.marks.some((m) => m.rects.length > 0))
+                      }
+                      onClick={() => void exportHandwriting(true)}
+                    >
+                      <FileOutput size={16} />
+                    </button>
+                    <button
+                      className="icon-button"
+                      title="导出 HTML 笔记（含区域截图）"
+                      aria-label="导出 HTML 笔记"
+                      onClick={() => void exportRichNotes()}
+                    >
+                      <FileCode2 size={16} />
+                    </button>
+                    <button
+                      className="icon-button"
+                      title="导出 Markdown 笔记"
+                      onClick={() => void exportNotes()}
+                    >
+                      <Download size={16} />
+                    </button>
+                  </div>
                 </div>
                 <div className="note-composer">
                   <span>
@@ -2182,7 +2856,7 @@ export default function App() {
                           key={m.id}
                         >
                           <div className="note-meta">
-                            <button onClick={() => navigate(m.page)}>
+                            <button onClick={() => void navigateToMark(m)}>
                               {m.kind === "highlight" ? (
                                 <Highlighter size={13} />
                               ) : m.kind === "area" ? (
@@ -2193,36 +2867,120 @@ export default function App() {
                               第 {printedPage(m.page, book.pageOffset, labels)}{" "}
                               页
                             </button>
+                            {m.kind === "highlight" && (
+                              <div className="note-colors" aria-label="高亮颜色">
+                                {HIGHLIGHT_COLORS.map((color) => (
+                                  <button
+                                    key={color}
+                                    type="button"
+                                    className={`note-color color-${color} ${
+                                      (m.color || "yellow") === color
+                                        ? "active"
+                                        : ""
+                                    }`}
+                                    aria-label={`改为${
+                                      color === "yellow"
+                                        ? "黄色"
+                                        : color === "green"
+                                          ? "绿色"
+                                          : color === "blue"
+                                            ? "蓝色"
+                                            : "红色"
+                                    }高亮`}
+                                    onClick={() =>
+                                      updateBook((b) => ({
+                                        ...b,
+                                        marks: b.marks.map((mark) =>
+                                          mark.id === m.id
+                                            ? {
+                                                ...mark,
+                                                color:
+                                                  color === "yellow"
+                                                    ? undefined
+                                                    : color,
+                                              }
+                                            : mark,
+                                        ),
+                                      }))
+                                    }
+                                  />
+                                ))}
+                              </div>
+                            )}
                             <button
                               className="icon-button delete-button"
                               title="删除标注"
                               onClick={() => {
+                                const removed = m;
+                                const targetBookId = book.id;
                                 updateBook((b) => ({
                                   ...b,
                                   marks: b.marks.filter(
                                     (mark) => mark.id !== m.id,
                                   ),
                                 }));
-                                notify("已删除标注");
+                                notify("已删除标注", {
+                                  label: "撤销删除",
+                                  run: () => {
+                                    updateLibrary((l) => ({
+                                      ...l,
+                                      books: l.books.map((b) =>
+                                        b.id === targetBookId &&
+                                        !b.marks.some(
+                                          (mark) => mark.id === removed.id,
+                                        )
+                                          ? {
+                                              ...b,
+                                              marks: [...b.marks, removed],
+                                            }
+                                          : b,
+                                      ),
+                                    }));
+                                    setFocusedMark(removed.id);
+                                  },
+                                });
                               }}
                             >
                               <Trash2 size={13} />
                             </button>
                           </div>
                           {m.quote && (
-                            <blockquote onClick={() => navigate(m.page)}>
+                            <blockquote onClick={() => void navigateToMark(m)}>
                               {m.quote}
                             </blockquote>
                           )}
                           {m.kind === "area" && (
-                            <button
-                              className="area-reference"
-                              onClick={() => navigate(m.page)}
-                            >
-                              <Scan size={15} />
-                              查看框选区域
-                              <ArrowUpRight size={13} />
-                            </button>
+                            <>
+                              <button
+                                className="area-reference"
+                                onClick={() => void navigateToMark(m)}
+                              >
+                                {pdf && m.rects[0] && (
+                                  <AreaSnippet
+                                    pdf={pdf}
+                                    page={m.page}
+                                    rect={m.rects[0]}
+                                    rotation={book.position.rotation}
+                                  />
+                                )}
+                                <span>
+                                  <Scan size={15} />
+                                  查看框选区域
+                                  <ArrowUpRight size={13} />
+                                </span>
+                              </button>
+                              <div className="area-mark-actions">
+                                <button
+                                  type="button"
+                                  className="text-button area-ocr-button"
+                                  disabled={ocrBusyId === m.id || !pdf}
+                                  onClick={() => void ocrAreaMark(m)}
+                                >
+                                  <ScanText size={13} />
+                                  {ocrBusyId === m.id ? "正在识别…" : "OCR 识别"}
+                                </button>
+                              </div>
+                            </>
                           )}
                           <textarea
                             aria-label={`第 ${m.page} 页的标注笔记`}
@@ -2239,6 +2997,35 @@ export default function App() {
                               }))
                             }
                           />
+                          <div className="note-tag-bar">
+                            {PRESET_TAGS.map((tag) => {
+                              const nextNote = toggleNoteTag(m.note, tag);
+                              const active =
+                                nextNote !==
+                                (m.note.trim()
+                                  ? `${m.note.trim()} #${tag}`
+                                  : `#${tag}`);
+                              return (
+                                <button
+                                  key={tag}
+                                  type="button"
+                                  className={`note-tag-chip ${active ? "active" : ""}`}
+                                  onClick={() =>
+                                    updateBook((b) => ({
+                                      ...b,
+                                      marks: b.marks.map((mark) =>
+                                        mark.id === m.id
+                                          ? { ...mark, note: nextNote }
+                                          : mark,
+                                      ),
+                                    }))
+                                  }
+                                >
+                                  #{tag}
+                                </button>
+                              );
+                            })}
+                          </div>
                         </article>
                       ))
                   ) : (
@@ -2545,8 +3332,19 @@ export default function App() {
       )}
       {toast && (
         <div className="toast" role="status">
-          <span>{toast}</span>
-          <button aria-label="关闭提示" onClick={() => setToast("")}>
+          <span>{toast.text}</span>
+          {toast.action && (
+            <button
+              className="toast-action"
+              onClick={() => {
+                toast.action!.run();
+                setToast(null);
+              }}
+            >
+              {toast.action.label}
+            </button>
+          )}
+          <button aria-label="关闭提示" onClick={() => setToast(null)}>
             <X size={15} />
           </button>
         </div>

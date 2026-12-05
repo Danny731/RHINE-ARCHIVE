@@ -74,6 +74,15 @@ body,
   mix-blend-mode: normal;
   background: #efc56b4d;
 }
+[data-theme="dark"] .pdf-mark.color-green {
+  background: #67c9854d;
+}
+[data-theme="dark"] .pdf-mark.color-blue {
+  background: #66a9eb4d;
+}
+[data-theme="dark"] .pdf-mark.color-red {
+  background: #eb7a704d;
+}
 [data-theme="dark"] .pdf-mark.area {
   background: #efc56b1a;
   border-color: #e1bc78;
@@ -81,8 +90,21 @@ body,
 [data-theme="dark"] .pdf-mark:hover {
   background: #efc56b73;
 }
+[data-theme="dark"] .pdf-mark.color-green:hover {
+  background: #67c98573;
+}
+[data-theme="dark"] .pdf-mark.color-blue:hover {
+  background: #66a9eb73;
+}
+[data-theme="dark"] .pdf-mark.color-red:hover {
+  background: #eb7a7073;
+}
 [data-theme="dark"] .pdf-page .textLayer .search-hit {
   background: #eebc5166;
+}
+[data-theme="dark"] .pdf-page .textLayer .search-hit.search-hit-active {
+  background: #f59e0b99;
+  box-shadow: 0 0 0 1px #f59e0b;
 }
 [data-theme="dark"] .pdf-page .textLayer ::selection {
   background: #82b4ed66;
@@ -1703,4 +1725,386 @@ progress {
     height: 220px;
     padding: 24px 20px 30px;
   }
+}
+
+/* Multi-color highlights, active search jump, selection popover, area snippets, swatches and toast actions. */
+.pdf-mark.color-green {
+  background: #67c98566;
+}
+.pdf-mark.color-green:hover {
+  background: #4fb87094;
+}
+.pdf-mark.color-blue {
+  background: #66a9eb66;
+}
+.pdf-mark.color-blue:hover {
+  background: #4893e094;
+}
+.pdf-mark.color-red {
+  background: #eb7a7066;
+}
+.pdf-mark.color-red:hover {
+  background: #dc5f5494;
+}
+.pdf-page .textLayer .search-hit.search-hit-active {
+  background: #f59e0bb3;
+  box-shadow: 0 0 0 1px #d97706;
+}
+.selection-popover {
+  position: absolute;
+  transform: translateX(-50%);
+  z-index: 12;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  box-shadow: var(--shadow);
+  white-space: nowrap;
+}
+.selection-color,
+.note-color {
+  width: 15px;
+  height: 15px;
+  border-radius: 999px;
+  padding: 0;
+  border: 1px solid #0003;
+  flex-shrink: 0;
+}
+.selection-color.color-yellow,
+.note-color.color-yellow {
+  background: #efd253;
+}
+.selection-color.color-green,
+.note-color.color-green {
+  background: #67c985;
+}
+.selection-color.color-blue,
+.note-color.color-blue {
+  background: #66a9eb;
+}
+.selection-color.color-red,
+.note-color.color-red {
+  background: #eb7a70;
+}
+.note-color {
+  width: 11px;
+  height: 11px;
+  opacity: 0.55;
+}
+.note-color.active,
+.note-color:hover,
+.selection-color:hover {
+  opacity: 1;
+  transform: scale(1.1);
+}
+.note-color.active {
+  outline: 1.5px solid var(--text);
+  outline-offset: 1px;
+}
+.selection-divider {
+  width: 1px;
+  height: 14px;
+  background: var(--line);
+}
+.selection-action {
+  font-size: 11px;
+  color: var(--text);
+  padding: 3px 6px;
+  border-radius: 2px;
+  gap: 4px;
+}
+.selection-action:hover {
+  background: var(--accent-bg);
+  color: var(--accent);
+}
+.ink-swatches {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+.ink-swatch {
+  width: 16px;
+  height: 16px;
+  border-radius: 999px;
+  padding: 0;
+  border: 1px solid #0003;
+}
+.ink-swatch.active {
+  outline: 2px solid var(--gold);
+  outline-offset: 2px;
+}
+.search-nav {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  margin-left: auto;
+}
+.search-nav > span {
+  font-family: Consolas, monospace;
+  font-size: 10px;
+  color: var(--muted);
+  margin-right: 2px;
+}
+.search-nav .icon-button {
+  width: 22px;
+  height: 22px;
+}
+.search-count {
+  font-style: normal;
+  margin-left: 6px;
+  padding: 1px 5px;
+  border-radius: 2px;
+  background: var(--accent-bg);
+  color: var(--accent);
+  font-size: 9px;
+}
+.search-result.active {
+  background: var(--accent-bg);
+}
+.notes-heading-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.note-colors {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+  margin-right: 6px;
+}
+.area-reference {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+  padding: 8px;
+}
+.area-reference > span {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+}
+.area-snippet {
+  width: 100%;
+  min-height: 44px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  overflow: hidden;
+}
+.area-snippet img {
+  display: block;
+  max-width: 100%;
+  max-height: 180px;
+  object-fit: contain;
+  filter: var(--pdf-display-filter);
+}
+.area-snippet-placeholder {
+  font-size: 10px;
+  color: var(--muted);
+  padding: 12px;
+}
+.bookmark-edit-form {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  width: 100%;
+  padding: 4px;
+}
+.bookmark-edit-form input {
+  flex: 1;
+  min-width: 0;
+  font-size: 11px;
+  padding: 4px 6px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  border-radius: 2px;
+}
+.bookmark-edit-form .icon-button {
+  width: 24px;
+  height: 24px;
+}
+.toast-action {
+  color: var(--gold);
+  font-size: 12px;
+  font-weight: 600;
+  text-decoration: underline;
+  padding: 2px 4px;
+  flex-shrink: 0;
+}
+.toc-editor-buttons {
+  gap: 4px;
+}
+.toc-editor-buttons .small-primary {
+  margin-left: auto;
+}
+.page-surface {
+  position: absolute;
+}
+.crop-control-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+.crop-popover {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 25;
+  width: 248px;
+  padding: 12px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  box-shadow: var(--shadow);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.crop-popover-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+.crop-popover-head strong {
+  font-size: 12.5px;
+  color: var(--ink);
+}
+.crop-popover-head span {
+  font-size: 10.5px;
+  color: var(--muted);
+}
+.crop-popover-actions {
+  display: flex;
+  gap: 6px;
+}
+.crop-popover-actions .ghost-button {
+  flex: 1;
+  font-size: 11.5px;
+  padding: 5px 8px;
+}
+.crop-popover-hint {
+  margin: 0;
+  font-size: 11px;
+  color: var(--muted);
+}
+.crop-sliders {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.crop-slider-row {
+  display: grid;
+  grid-template-columns: 42px 1fr 34px;
+  align-items: center;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--ink);
+}
+.crop-slider-row input[type="range"] {
+  width: 100%;
+  accent-color: var(--gold);
+}
+.crop-slider-row em {
+  font-style: normal;
+  text-align: right;
+  font-size: 11px;
+  color: var(--muted);
+}
+.link-preview {
+  position: absolute;
+  z-index: 14;
+  width: 280px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  box-shadow: var(--shadow);
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.link-preview-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--ink);
+}
+.link-preview-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.link-preview-actions button {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 11px;
+  padding: 3px 7px;
+  border-radius: 3px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--ink);
+  cursor: pointer;
+}
+.link-preview-actions button:hover {
+  border-color: var(--gold);
+  color: var(--gold);
+}
+.link-preview-shot {
+  width: 100%;
+  min-height: 84px;
+  max-height: 152px;
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  background: var(--pdf-paper);
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.link-preview-shot img {
+  display: block;
+  width: 100%;
+  height: auto;
+  filter: var(--pdf-display-filter);
+}
+.link-preview-loading {
+  font-size: 11px;
+  color: var(--muted);
+  padding: 18px 8px;
+}
+.toc-ocr-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--ink);
+  cursor: pointer;
+}
+.toc-ocr-option input {
+  margin-top: 3px;
+  accent-color: var(--gold);
+}
+.area-mark-actions {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: -2px;
+}
+.area-ocr-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
 }

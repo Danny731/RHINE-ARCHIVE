@@ -148,6 +148,19 @@ describe("tab workspace invariants", () => {
     for (const value of invalid)
       expect(() => validateWorkspace(value, books)).toThrow();
   });
+  it("accepts fit mode in tab positions and rejects invalid fit values", () => {
+    const w = patchReaderTab(tabs(), "t0", {
+      position: { ...initialPosition(), fit: "page" },
+    });
+    validateWorkspace(w, books);
+    const bad = {
+      ...w,
+      tabs: w.tabs.map((t, i) =>
+        i === 0 ? { ...t, position: { ...t.position, fit: "invalid" } } : t,
+      ),
+    };
+    expect(() => validateWorkspace(bad, books)).toThrow();
+  });
   it("long sequences of rearrangement never orphan or duplicate tabs", () => {
     let w = tabs();
     for (let i = 0; i < 30; i++) {

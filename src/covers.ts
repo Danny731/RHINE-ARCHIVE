@@ -2,9 +2,13 @@ import type { PDFDocumentProxy, PDFDocumentLoadingTask } from "pdfjs-dist";
 import type { Book } from "./model";
 import { cachedCover, cacheCover, coverKey } from "./cover-cache";
 import { RenderScheduler, renderScheduler } from "./render-scheduler";
-import { cachedFile, desktop, readPdf } from "./storage";
+import { cachedFile, desktop } from "./storage";
 import { readDemo } from "./demo";
-import { loadPdf } from "./pdf";
+import {
+  loadPdf,
+  resolveDesktopPdfSource,
+  type PdfStreamSource,
+} from "./pdf";
 import { documentSignature } from "./toc/generate";
 import { identifyBook } from "./book-identity";
 
@@ -77,20 +81,33 @@ export async function getCover(book: Book, signal: AbortSignal): Promise<Blob> {
       };
       signal.addEventListener("abort", cancel, { once: true });
       try {
-        let bytes: Uint8Array;
-        if (book.source === "demo") bytes = await readDemo(book);
-        else if (desktop && book.path) bytes = await readPdf(book.path);
-        else {
+        let source: Uint8Array | PdfStreamSource;
+        let signature: string;
+        if (book.source === "demo") {
+          const bytes = await readDemo(book);
+          check(signal);
+          signature = await documentSignature(bytes);
+          source = bytes;
+        } else if (desktop && book.path) {
+          const resolved = await resolveDesktopPdfSource(
+            book.path,
+            documentSignature,
+          );
+          check(signal);
+          signature = resolved.signature;
+          source = resolved.source;
+        } else {
           const file = await cachedFile(book.id);
           if (!file) throw new Error("请打开或重新定位 PDF 后生成封面");
           if (file.size > 512 * 1024 * 1024)
             throw new Error("PDF 超过大小限制");
-          bytes = new Uint8Array(await file.arrayBuffer());
+          const bytes = new Uint8Array(await file.arrayBuffer());
+          check(signal);
+          signature = await documentSignature(bytes);
+          source = bytes;
         }
         check(signal);
-        const signature = await documentSignature(bytes);
-        check(signal);
-        task = loadPdf(bytes);
+        task = loadPdf(source);
         // Do not display password prompts while browsing the shelf.
         task.onPassword = () => {
           void task?.destroy().catch(() => {});

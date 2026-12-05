@@ -8,6 +8,8 @@ import type { PDFPageProxy } from "pdfjs-dist";
 import type { ToolMode } from "../model";
 import {
   hitsStroke,
+  smoothInkPoints,
+  snapLineEnd,
   type InkChange,
   type InkPoint,
   type InkStroke,
@@ -33,6 +35,7 @@ export default function InkLayer({
   const gesture = useRef<{
     pointer: number;
     erase: boolean;
+    origin: InkPoint;
     stroke: InkStroke;
     removed: Set<string>;
   } | null>(null);
@@ -74,6 +77,12 @@ export default function InkLayer({
   function collect(e: ReactPointerEvent<SVGSVGElement>) {
     const g = gesture.current;
     if (!g || g.pointer !== e.pointerId) return;
+    if (!g.erase && e.shiftKey) {
+      const p = point(e, e.currentTarget);
+      g.stroke.points = [g.origin, snapLineEnd(g.origin, p)];
+      setDraft({ ...g.stroke, points: [...g.stroke.points] });
+      return;
+    }
     const samples = e.nativeEvent.getCoalescedEvents?.();
     for (const sample of samples?.length ? samples : [e]) {
       const p = point(sample, e.currentTarget);
@@ -104,16 +113,20 @@ export default function InkLayer({
     e.preventDefault();
     e.currentTarget.focus({ preventScroll: true });
     e.currentTarget.setPointerCapture(e.pointerId);
+    const origin = point(e, e.currentTarget);
     gesture.current = {
       pointer: e.pointerId,
       erase: tool === "eraser" || e.button === 5,
+      origin,
       removed: new Set(),
       stroke: {
         id: crypto.randomUUID(),
         page,
-        ...pen,
+        color: pen.color,
+        width: pen.width,
+        ...(pen.highlighter ? { opacity: 0.35 } : {}),
         created: Date.now(),
-        points: [point(e, e.currentTarget)],
+        points: [origin],
       },
     };
     collect(e);
@@ -122,6 +135,9 @@ export default function InkLayer({
     if (gesture.current?.pointer !== e.pointerId) return;
     collect(e);
     const g = gesture.current!;
+    if (!g.erase && !e.shiftKey && g.stroke.points.length >= 3) {
+      g.stroke.points = smoothInkPoints(g.stroke.points);
+    }
     const change = {
       added: g.erase ? [] : [g.stroke],
       removed: strokes.filter((s) => g.removed.has(s.id)),
@@ -133,7 +149,11 @@ export default function InkLayer({
   }
   function render(s: InkStroke, preview = false) {
     const points = s.points.map((p) => viewport.convertToViewportPoint(...p));
-    const common = { "data-ink-id": preview ? undefined : s.id, fill: s.color };
+    const common = {
+      "data-ink-id": preview ? undefined : s.id,
+      fill: s.color,
+      opacity: s.opacity,
+    };
     if (points.length === 1)
       return (
         <circle

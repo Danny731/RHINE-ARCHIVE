@@ -5,6 +5,8 @@ import {
   mergeLibraries,
   validateLibrary,
   initialPosition,
+  spreadPages,
+  stepSpreadPage,
   type Book,
 } from "./model";
 const book: Book = {
@@ -104,5 +106,125 @@ describe("backup safety", () => {
       "new note",
     );
     expect(merged.books[0].path).toBe("C:/book.pdf");
+  });
+  it("validates optional highlight colors, fit modes and spread cover alignment", () => {
+    const valid = validateLibrary({
+      version: 1,
+      dark: false,
+      books: [
+        {
+          ...book,
+          spreadCover: true,
+          position: { ...initialPosition(), fit: "page" },
+          marks: [
+            {
+              id: "m1",
+              page: 1,
+              kind: "highlight",
+              color: "green",
+              rects: [[0, 0, 10, 10]],
+              quote: "test",
+              note: "",
+              created: 1,
+            },
+          ],
+        },
+      ],
+    });
+    expect(valid.books[0].spreadCover).toBe(true);
+    expect(valid.books[0].position.fit).toBe("page");
+    expect(valid.books[0].marks[0].color).toBe("green");
+    expect(() =>
+      validateLibrary({
+        version: 1,
+        dark: false,
+        books: [
+          {
+            ...book,
+            marks: [
+              {
+                id: "m1",
+                page: 1,
+                kind: "highlight",
+                color: "purple",
+                rects: [[0, 0, 10, 10]],
+                quote: "test",
+                note: "",
+                created: 1,
+              },
+            ],
+          },
+        ],
+      }),
+    ).toThrow();
+    expect(() =>
+      validateLibrary({
+        version: 1,
+        dark: false,
+        books: [{ ...book, position: { ...initialPosition(), fit: "auto" } }],
+      }),
+    ).toThrow();
+    expect(spreadPages(1, 5, false)).toEqual([1, 2]);
+    expect(spreadPages(1, 5, true)).toEqual([1]);
+    expect(spreadPages(2, 5, true)).toEqual([2, 3]);
+    expect(spreadPages(3, 5, true)).toEqual([2, 3]);
+    expect(spreadPages(4, 5, true)).toEqual([4, 5]);
+    expect(spreadPages(5, 5, true)).toEqual([4, 5]);
+    expect(stepSpreadPage(1, 1, 5, true)).toBe(2);
+    expect(stepSpreadPage(2, -1, 5, true)).toBe(1);
+    expect(stepSpreadPage(3, 1, 5, true)).toBe(4);
+    expect(stepSpreadPage(4, -1, 5, true)).toBe(2);
+    expect(stepSpreadPage(1, 1, 5, false)).toBe(3);
+  });
+  it("validates and merges marginCrop cleanly", () => {
+    const valid = validateLibrary({
+      version: 1,
+      dark: false,
+      books: [
+        { ...book, marginCrop: { top: 0.05, right: 0.1, bottom: 0.05, left: 0.1 } },
+      ],
+    });
+    expect(valid.books[0]?.marginCrop).toEqual({
+      top: 0.05,
+      right: 0.1,
+      bottom: 0.05,
+      left: 0.1,
+    });
+    expect(() =>
+      validateLibrary({
+        version: 1,
+        dark: false,
+        books: [{ ...book, marginCrop: { top: 0.4, right: 0, bottom: 0, left: 0 } }],
+      }),
+    ).toThrow();
+    expect(() =>
+      validateLibrary({
+        version: 1,
+        dark: false,
+        books: [
+          { ...book, marginCrop: { top: 0.35, right: 0, bottom: 0.35, left: 0 } },
+        ],
+      }),
+    ).toThrow();
+    const merged = mergeLibraries(
+      { version: 1, dark: false, books: [{ ...book, opened: 2 }] },
+      {
+        version: 1,
+        dark: false,
+        books: [
+          {
+            ...book,
+            opened: 1,
+            marginCrop: { top: 0.08, right: 0.08, bottom: 0.08, left: 0.08 },
+          },
+        ],
+      },
+    );
+    expect(merged.books[0]?.marginCrop).toEqual({
+      top: 0.08,
+      right: 0.08,
+      bottom: 0.08,
+      left: 0.08,
+    });
   });
 });

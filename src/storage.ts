@@ -95,6 +95,9 @@ export function saveLibrary(lib: Library): Promise<void> {
 export async function pickPdf(): Promise<string | null> {
   return invoke("pick_pdf");
 }
+export async function pickPdfs(): Promise<string[]> {
+  return invoke("pick_pdfs");
+}
 export async function exportPdf(
   bytes: Uint8Array,
   name: string,
@@ -109,6 +112,19 @@ export async function exportPdf(
   a.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
   return true;
+}
+export type PdfStreamInfo = { size: number; signature: string };
+export async function inspectPdf(path: string): Promise<PdfStreamInfo | null> {
+  return invoke<PdfStreamInfo | null>("inspect_pdf", { path });
+}
+export async function readPdfRange(
+  path: string,
+  offset: number,
+  length: number,
+): Promise<Uint8Array> {
+  return new Uint8Array(
+    await invoke<ArrayBuffer>("read_pdf_range", { path, offset, length }),
+  );
 }
 export async function readPdf(path: string): Promise<Uint8Array> {
   return new Uint8Array(await invoke<ArrayBuffer>("read_pdf", { path }));
@@ -154,9 +170,12 @@ export async function exportText(
   name: string,
 ): Promise<boolean> {
   if (desktop) return invoke<boolean>("export_text", { content, name });
-  const url = URL.createObjectURL(
-    new Blob([content], { type: "text/plain;charset=utf-8" }),
-  );
+  const mime = name.endsWith(".html")
+    ? "text/html;charset=utf-8"
+    : name.endsWith(".json")
+      ? "application/json;charset=utf-8"
+      : "text/plain;charset=utf-8";
+  const url = URL.createObjectURL(new Blob([content], { type: mime }));
   const a = document.createElement("a");
   a.href = url;
   a.download = name;

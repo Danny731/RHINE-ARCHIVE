@@ -42,6 +42,7 @@ export type TocOptions = {
   labels: string[] | null;
   pageOffset: number;
   documentSignature: string;
+  useOcr?: boolean;
 };
 export const TOC_VERSION = "1.1.0";
 export const MAX_TOC_NODES = 5000;
@@ -159,4 +160,87 @@ export function tocDepth(nodes: TocNode[], id: string): number {
     n = map.get(n.parentId);
   }
   return depth;
+}
+export function insertTocNodeByPage(
+  nodes: TocNode[],
+  node: TocNode,
+  offsets?: ReadonlyMap<string, number>,
+): TocNode[] {
+  if (!node.target) return [...nodes, node];
+  const nodeOffset = offsets?.get(node.id) ?? 1;
+  const insertAt = nodes.findIndex(
+    (n) =>
+      n.parentId === node.parentId &&
+      n.target !== null &&
+      (n.target.page > node.target!.page ||
+        (n.target.page === node.target!.page &&
+          (offsets?.get(n.id) ?? 0) > nodeOffset)),
+  );
+  if (insertAt < 0) return [...nodes, node];
+  const next = [...nodes];
+  next.splice(insertAt, 0, node);
+  return next;
+}
+export function moveTocNode(
+  nodes: TocNode[],
+  id: string,
+  direction: -1 | 1,
+): TocNode[] {
+  const target = nodes.find((n) => n.id === id);
+  if (!target) return nodes;
+  const siblingIndices: number[] = [];
+  nodes.forEach((n, index) => {
+    if (n.parentId === target.parentId) siblingIndices.push(index);
+  });
+  const pos = siblingIndices.findIndex((idx) => nodes[idx].id === id);
+  const swapPos = pos + direction;
+  if (pos < 0 || swapPos < 0 || swapPos >= siblingIndices.length) return nodes;
+  const next = [...nodes];
+  const a = siblingIndices[pos],
+    b = siblingIndices[swapPos];
+  [next[a], next[b]] = [next[b], next[a]];
+  return next;
+}
+export function sortTocNodesByPage(
+  nodes: TocNode[],
+  offsets?: ReadonlyMap<string, number>,
+): TocNode[] {
+  const groups = new Map<string | null, TocNode[]>();
+  for (const n of nodes) {
+    const list = groups.get(n.parentId);
+    if (list) list.push(n);
+    else groups.set(n.parentId, [n]);
+  }
+  const sortedChildren = new Map<string | null, TocNode[]>();
+  for (const [parentId, list] of groups) {
+    const leading: TocNode[] = [];
+    const buckets: { anchor: TocNode; trailing: TocNode[] }[] = [];
+    for (const item of list) {
+      if (item.target !== null) {
+        buckets.push({ anchor: item, trailing: [] });
+      } else if (buckets.length > 0) {
+        buckets[buckets.length - 1].trailing.push(item);
+      } else {
+        leading.push(item);
+      }
+    }
+    buckets.sort(
+      (a, b) =>
+        a.anchor.target!.page - b.anchor.target!.page ||
+        (offsets?.get(a.anchor.id) ?? 0) - (offsets?.get(b.anchor.id) ?? 0),
+    );
+    sortedChildren.set(parentId, [
+      ...leading,
+      ...buckets.flatMap((b) => [b.anchor, ...b.trailing]),
+    ]);
+  }
+  const result: TocNode[] = [];
+  const visit = (parentId: string | null) => {
+    for (const child of sortedChildren.get(parentId) || []) {
+      result.push(child);
+      visit(child.id);
+    }
+  };
+  visit(null);
+  return result;
 }

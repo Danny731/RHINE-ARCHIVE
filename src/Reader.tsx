@@ -18,25 +18,38 @@ import {
 } from "pdfjs-dist";
 type PageViewport = ReturnType<PDFPageProxy["getViewport"]>;
 import {
+  BookOpen,
   ChevronLeft,
   ChevronRight,
+  Columns2,
+  Crop,
+  Maximize,
+  Minimize2,
   Minus,
   Plus,
   RotateCw,
-  Maximize,
-  Columns2,
 } from "lucide-react";
 import {
   clampPage,
   printedPage,
   resolvePage,
+  spreadPages,
+  stepSpreadPage,
+  type FitMode,
+  type HighlightColor,
+  type MarginCrop,
   type Mark,
   type PdfRect,
   type ReadingPosition,
   type ToolMode,
   type ViewMode,
 } from "./model";
-import { destinationPage, pageSizeOf } from "./pdf";
+import {
+  destinationOffset,
+  destinationTarget,
+  pageSizeOf,
+} from "./pdf";
+import { isCropped } from "./margin-crop";
 import {
   ensurePageSize,
   geometryVersion,
@@ -44,7 +57,11 @@ import {
 } from "./page-geometry";
 import { canvasScale, renderScheduler } from "./render-scheduler";
 import { observeThumbnail } from "./visibility";
+import CropPopover from "./components/CropPopover";
 import InkLayer from "./components/InkLayer";
+import LinkPreview from "./components/LinkPreview";
+import SelectionPopover from "./components/SelectionPopover";
+import { findSpanMatches } from "./search";
 import { isMac, primaryKey, primaryModifier } from "./platform";
 import type { InkChange, InkStroke, PenStyle } from "./ink";
 
@@ -55,15 +72,56 @@ type InkProps = {
 };
 
 const pageUsers = new WeakMap<PDFPageProxy, number>();
+function croppedDimensions(
+  size: { width: number; height: number },
+  rotation: number,
+  crop?: MarginCrop,
+) {
+  const fullW = rotation % 180 ? size.height : size.width;
+  const fullH = rotation % 180 ? size.width : size.height;
+  const leftFrac = crop?.left ?? 0;
+  const rightFrac = crop?.right ?? 0;
+  const topFrac = crop?.top ?? 0;
+  const bottomFrac = crop?.bottom ?? 0;
+  const visW = fullW * Math.max(0.4, 1 - leftFrac - rightFrac);
+  const visH = fullH * Math.max(0.4, 1 - topFrac - bottomFrac);
+  return { fullW, fullH, visW, visH, leftFrac, topFrac };
+}
 function fitScale(
   width: number,
   size: { width: number; height: number },
   rotation: number,
+  crop?: MarginCrop,
 ) {
+  const dims = croppedDimensions(size, rotation, crop);
+  return Math.min(2, Math.max(0.15, (width - 48) / dims.visW));
+}
+function fitPageScale(
+  width: number,
+  height: number,
+  size: { width: number; height: number },
+  rotation: number,
+  crop?: MarginCrop,
+) {
+  const dims = croppedDimensions(size, rotation, crop);
   return Math.min(
     2,
-    Math.max(0.15, (width - 48) / (rotation % 180 ? size.height : size.width)),
+    Math.max(0.15, Math.min((width - 48) / dims.visW, (height - 76) / dims.visH)),
   );
+}
+function pageDisplayScale(
+  zoom: number,
+  fit: FitMode | undefined,
+  width: number,
+  height: number,
+  size: { width: number; height: number },
+  rotation: number,
+  crop?: MarginCrop,
+) {
+  if (zoom) return zoom;
+  return fit === "page"
+    ? fitPageScale(width, height, size, rotation, crop)
+    : fitScale(width, size, rotation, crop);
 }
 function retainPage(page: PDFPageProxy) {
   pageUsers.set(page, (pageUsers.get(page) || 0) + 1);
@@ -77,41 +135,58 @@ type PageProps = InkProps & {
   pdf: PDFDocumentProxy;
   number: number;
   width: number;
+  height: number;
   zoom: number;
+  fit?: FitMode;
   rotation: number;
+  marginCrop?: MarginCrop;
   active: boolean;
   priority: number;
   tool: ToolMode;
   marks: Mark[];
   search: string;
+  activeSearchMatch?: {
+    page: number;
+    indexOnPage: number;
+    ticket?: number;
+  } | null;
   onMark: (
     page: number,
     rects: PdfRect[],
     quote: string,
     kind: "highlight" | "area",
+    color?: HighlightColor,
+    openNotes?: boolean,
   ) => void;
-  onJump: (page: number) => void;
+  onJump: (page: number, offset?: number) => void;
+  onJumpSplit?: (page: number, offset?: number) => void;
   onFocusMark: (id: string) => void;
 };
 function Page({
   pdf,
   number,
   width,
+  height,
   zoom,
+  fit,
   rotation,
+  marginCrop,
   active,
   priority,
   tool,
   marks,
   search,
+  activeSearchMatch,
   onMark,
   onJump,
+  onJumpSplit,
   onFocusMark,
   inkStrokes,
   pen,
   onInkChange,
 }: PageProps) {
   const holder = useRef<HTMLDivElement>(null);
+  const surface = useRef<HTMLDivElement>(null);
   const canvasHost = useRef<HTMLDivElement>(null);
   const text = useRef<HTMLDivElement>(null);
   const size = pageSizeOf(pdf, number);
@@ -122,10 +197,42 @@ function Page({
   const [drag, setDrag] = useState<[number, number, number, number] | null>(
     null,
   );
+  const [selectionMenu, setSelectionMenu] = useState<{
+    x: number;
+    y: number;
+    rects: PdfRect[];
+    quote: string;
+  } | null>(null);
+  const [hoverLink, setHoverLink] = useState<{
+    targetPage: number;
+    offset: number | null;
+    anchor: { x: number; y: number };
+  } | null>(null);
+  const linkHoverTimer = useRef<ReturnType<typeof setTimeout> | undefined>(
+    undefined,
+  );
+  const linkCloseTimer = useRef<ReturnType<typeof setTimeout> | undefined>(
+    undefined,
+  );
+  const linkHoverToken = useRef(0);
   const drawing = useRef<[number, number] | null>(null);
-  const scale = zoom || fitScale(width, size, rotation);
-  const pageWidth = (rotation % 180 ? size.height : size.width) * scale;
-  const pageHeight = (rotation % 180 ? size.width : size.height) * scale;
+  const scrolledTicket = useRef(0);
+  const scale = pageDisplayScale(
+    zoom,
+    fit,
+    width,
+    height,
+    size,
+    rotation,
+    marginCrop,
+  );
+  const dims = croppedDimensions(size, rotation, marginCrop);
+  const pageWidth = dims.fullW * scale;
+  const pageHeight = dims.fullH * scale;
+  const clippedWidth = dims.visW * scale;
+  const clippedHeight = dims.visH * scale;
+  const offsetLeft = -dims.leftFrac * pageWidth;
+  const offsetTop = -dims.topFrac * pageHeight;
 
   useEffect(() => {
     if (!active) {
@@ -141,6 +248,7 @@ function Page({
     oldCanvas.width = oldCanvas.height = 0;
     oldCanvas.setAttribute("aria-label", `第 ${number} 页`);
     canvasHost.current?.replaceChildren(oldCanvas);
+    text.current?.replaceChildren();
     setError("");
     setReady(false);
     const work = renderScheduler.run(
@@ -217,16 +325,81 @@ function Page({
 
   useEffect(() => {
     if (!ready || !text.current) return;
-    const query = search.trim().toLocaleLowerCase();
-    text.current
-      .querySelectorAll("span")
-      .forEach((el) =>
-        el.classList.toggle(
-          "search-hit",
-          !!query && !!el.textContent?.toLocaleLowerCase().includes(query),
-        ),
-      );
-  }, [search, ready]);
+    const spans = [...text.current.querySelectorAll("span")];
+    const { matchSpans, hitSpans } = findSpanMatches(
+      spans.map((el) => el.textContent || ""),
+      search,
+    );
+    const activeIndex =
+      activeSearchMatch?.page === number ? activeSearchMatch.indexOnPage : -1;
+    const activeGroup = new Set(
+      activeIndex >= 0 ? matchSpans[activeIndex] || [] : [],
+    );
+    let firstActive: HTMLElement | undefined;
+    spans.forEach((el, index) => {
+      const isHit = hitSpans.has(index);
+      const isActive = activeGroup.has(index);
+      el.classList.toggle("search-hit", isHit);
+      el.classList.toggle("search-hit-active", isActive);
+      if (isActive && !firstActive) firstActive = el;
+    });
+    if (
+      firstActive &&
+      activeSearchMatch?.ticket &&
+      activeSearchMatch.ticket !== scrolledTicket.current
+    ) {
+      scrolledTicket.current = activeSearchMatch.ticket;
+      firstActive.scrollIntoView({ block: "nearest" });
+    }
+  }, [
+    search,
+    ready,
+    activeSearchMatch?.page,
+    activeSearchMatch?.indexOnPage,
+    activeSearchMatch?.ticket,
+    number,
+  ]);
+
+  useEffect(() => {
+    if (tool !== "select" || !ready) {
+      setSelectionMenu(null);
+      return;
+    }
+    if (!selectionMenu) return;
+    const clearIfCollapsed = () => {
+      const sel = window.getSelection();
+      if (!sel || sel.isCollapsed || !sel.toString().trim()) {
+        setSelectionMenu(null);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setSelectionMenu(null);
+    };
+    document.addEventListener("selectionchange", clearIfCollapsed);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("selectionchange", clearIfCollapsed);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [tool, ready, selectionMenu]);
+
+  useEffect(() => {
+    if (tool !== "select" || !active) {
+      setHoverLink(null);
+      if (linkHoverTimer.current) clearTimeout(linkHoverTimer.current);
+      if (linkCloseTimer.current) clearTimeout(linkCloseTimer.current);
+      linkHoverToken.current++;
+    }
+  }, [tool, active]);
+
+  useEffect(
+    () => () => {
+      if (linkHoverTimer.current) clearTimeout(linkHoverTimer.current);
+      if (linkCloseTimer.current) clearTimeout(linkCloseTimer.current);
+      linkHoverToken.current++;
+    },
+    [],
+  );
 
   function pageRect(
     x1: number,
@@ -234,8 +407,8 @@ function Page({
     x2: number,
     y2: number,
   ): PdfRect | null {
-    if (!viewport || !holder.current) return null;
-    const b = holder.current.getBoundingClientRect();
+    if (!viewport || !surface.current) return null;
+    const b = surface.current.getBoundingClientRect();
     const p1 = viewport.convertToPdfPoint(
       ((x1 - b.left) * viewport.width) / b.width,
       ((y1 - b.top) * viewport.height) / b.height,
@@ -246,12 +419,18 @@ function Page({
     );
     return [p1[0], p1[1], p2[0], p2[1]];
   }
-  function highlight() {
-    if (tool !== "highlight" || !holder.current || !ready) return;
+  function selectionData() {
+    if (!holder.current || !surface.current || !text.current || !ready)
+      return null;
     const selection = window.getSelection();
-    if (!selection || selection.isCollapsed || !selection.rangeCount) return;
+    if (!selection || selection.isCollapsed || !selection.rangeCount)
+      return null;
     const range = selection.getRangeAt(0);
-    const bounds = holder.current.getBoundingClientRect();
+    if (!text.current.contains(range.commonAncestorContainer)) return null;
+    const quote = selection.toString();
+    if (!quote.trim()) return null;
+    const bounds = surface.current.getBoundingClientRect();
+    const clip = holder.current.getBoundingClientRect();
     const rects = [...range.getClientRects()]
       .filter(
         (r) =>
@@ -264,18 +443,43 @@ function Page({
       )
       .map((r) => pageRect(r.left, r.top, r.right, r.bottom))
       .filter((r): r is PdfRect => !!r);
-    if (rects.length) onMark(number, rects, selection.toString(), "highlight");
-    selection.removeAllRanges();
+    if (!rects.length) return null;
+    const box = range.getBoundingClientRect();
+    return { selection, rects, quote, bounds: clip, box };
+  }
+  function handleMouseUp() {
+    if (tool === "highlight") {
+      const data = selectionData();
+      if (!data) return;
+      onMark(number, data.rects, data.quote, "highlight");
+      data.selection.removeAllRanges();
+      return;
+    }
+    if (tool === "select") {
+      const data = selectionData();
+      if (!data) {
+        setSelectionMenu(null);
+        return;
+      }
+      const centerX = (data.box.left + data.box.right) / 2 - data.bounds.left;
+      const topY = data.box.top - data.bounds.top;
+      const x = Math.max(92, Math.min(Math.max(92, clippedWidth - 92), centerX));
+      const y =
+        topY >= 46
+          ? topY - 40
+          : Math.min(clippedHeight - 36, data.box.bottom - data.bounds.top + 8);
+      setSelectionMenu({ x, y, rects: data.rects, quote: data.quote });
+    }
   }
   function point(e: PointerEvent) {
-    const b = holder.current!.getBoundingClientRect();
+    const b = surface.current!.getBoundingClientRect();
     return [
       Math.min(b.width, Math.max(0, e.clientX - b.left)),
       Math.min(b.height, Math.max(0, e.clientY - b.top)),
     ] as [number, number];
   }
   function areaStart(e: PointerEvent) {
-    if (tool !== "area" || !ready) return;
+    if (tool !== "area" || !viewport) return;
     e.preventDefault();
     e.currentTarget.setPointerCapture(e.pointerId);
     drawing.current = point(e);
@@ -285,15 +489,42 @@ function Page({
     if (drawing.current) setDrag([...drawing.current, ...point(e)]);
   }
   function areaEnd(e: PointerEvent) {
-    if (!drawing.current || !holder.current) return;
+    if (!drawing.current || !surface.current) return;
     const [x, y] = drawing.current;
     const [ex, ey] = point(e);
     drawing.current = null;
     setDrag(null);
-    const b = holder.current.getBoundingClientRect();
+    const b = surface.current.getBoundingClientRect();
     if (Math.abs(ex - x) < 5 || Math.abs(ey - y) < 5) return;
     const rect = pageRect(b.left + x, b.top + y, b.left + ex, b.top + ey);
     if (rect) onMark(number, [rect], "", "area");
+  }
+  function scheduleLinkPreview(dest: unknown, linkEl: HTMLElement) {
+    if (linkCloseTimer.current) clearTimeout(linkCloseTimer.current);
+    if (linkHoverTimer.current) clearTimeout(linkHoverTimer.current);
+    const clip = holder.current?.getBoundingClientRect();
+    if (!clip) return;
+    const rect = linkEl.getBoundingClientRect();
+    const anchor = {
+      x: rect.left - clip.left + rect.width / 2,
+      y: rect.top - clip.top,
+    };
+    const token = ++linkHoverToken.current;
+    linkHoverTimer.current = setTimeout(() => {
+      void (async () => {
+        const target = await destinationTarget(pdf, dest);
+        if (!target || linkHoverToken.current !== token) return;
+        const offset = await destinationOffset(pdf, target).catch(() => null);
+        if (linkHoverToken.current !== token) return;
+        setHoverLink({ targetPage: target.page, offset, anchor });
+      })().catch(() => {});
+    }, 140);
+  }
+  function scheduleLinkClose() {
+    if (linkHoverTimer.current) clearTimeout(linkHoverTimer.current);
+    linkHoverToken.current++;
+    if (linkCloseTimer.current) clearTimeout(linkCloseTimer.current);
+    linkCloseTimer.current = setTimeout(() => setHoverLink(null), 160);
   }
   function rectStyle(rect: PdfRect): CSSProperties {
     if (!viewport) return {};
@@ -306,8 +537,6 @@ function Page({
       height: `${(Math.abs(y2 - y1) / viewport.height) * 100}%`,
     };
   }
-  const actualWidth = pageWidth;
-  const actualHeight = pageHeight;
   return (
     <>
       <div
@@ -315,88 +544,171 @@ function Page({
         className={`pdf-page tool-${tool}`}
         style={
           {
-            width: actualWidth,
-            height: actualHeight,
+            width: clippedWidth,
+            height: clippedHeight,
             "--scale-factor": scale,
             "--total-scale-factor": scale * (viewport?.userUnit || 1),
           } as CSSProperties
         }
-        onMouseUp={highlight}
+        onMouseUp={handleMouseUp}
       >
-        {active && (
-          <>
-            <div className="canvas-host" ref={canvasHost} />
-            <div ref={text} className="textLayer" />
-            <div className="mark-layer">
-              {marks
-                .filter((m) => m.page === number)
-                .flatMap((m) =>
-                  m.rects.map((r, i) => (
-                    <button
-                      key={`${m.id}-${i}`}
-                      title={m.note || m.quote || "区域标注"}
-                      className={`pdf-mark ${m.kind}`}
-                      style={rectStyle(r)}
-                      onClick={() => onFocusMark(m.id)}
-                    />
-                  )),
-                )}
-            </div>
-            {ready && viewport && (
-              <InkLayer
-                key={`${tool}:${viewport.transform.join(",")}`}
-                viewport={viewport}
-                page={number}
-                tool={tool}
-                pen={pen}
-                strokes={inkStrokes.filter((s) => s.page === number)}
-                onChange={onInkChange}
-              />
-            )}
-            {tool === "select" &&
-              links.map((l, i) => (
-                <button
-                  key={i}
-                  className="pdf-link"
-                  aria-label="跳转到文内引用"
-                  style={rectStyle(l.rect)}
-                  onClick={() =>
-                    void destinationPage(pdf, l.dest)
-                      .then((p) => p && onJump(p))
-                      .catch(() => {})
-                  }
+        <div
+          ref={surface}
+          className="page-surface"
+          style={{
+            width: pageWidth,
+            height: pageHeight,
+            left: offsetLeft,
+            top: offsetTop,
+          }}
+        >
+          {active && (
+            <>
+              <div className="canvas-host" ref={canvasHost} />
+              <div ref={text} className="textLayer" />
+              <div className="mark-layer">
+                {marks
+                  .filter((m) => m.page === number)
+                  .flatMap((m) =>
+                    m.rects.map((r, i) => (
+                      <button
+                        key={`${m.id}-${i}`}
+                        title={m.note || m.quote || "区域标注"}
+                        className={`pdf-mark ${m.kind}${m.color && m.color !== "yellow" ? ` color-${m.color}` : ""}`}
+                        style={rectStyle(r)}
+                        onClick={() => onFocusMark(m.id)}
+                      />
+                    )),
+                  )}
+              </div>
+              {ready && viewport && (
+                <InkLayer
+                  key={`${tool}:${viewport.transform.join(",")}`}
+                  viewport={viewport}
+                  page={number}
+                  tool={tool}
+                  pen={pen}
+                  strokes={inkStrokes.filter((s) => s.page === number)}
+                  onChange={onInkChange}
                 />
-              ))}
-            {tool === "area" && (
-              <div
-                className="area-layer"
-                onPointerDown={areaStart}
-                onPointerMove={areaMove}
-                onPointerUp={areaEnd}
-                onPointerCancel={() => {
-                  drawing.current = null;
-                  setDrag(null);
-                }}
-              >
-                {drag && (
-                  <div
-                    className="area-preview"
-                    style={{
-                      left: Math.min(drag[0], drag[2]),
-                      top: Math.min(drag[1], drag[3]),
-                      width: Math.abs(drag[2] - drag[0]),
-                      height: Math.abs(drag[3] - drag[1]),
+              )}
+              {tool === "select" &&
+                links.map((l, i) => (
+                  <button
+                    key={i}
+                    className="pdf-link"
+                    aria-label="跳转到文内引用"
+                    title={`${primaryKey} + 点击可分屏打开`}
+                    style={rectStyle(l.rect)}
+                    onMouseEnter={(e) =>
+                      scheduleLinkPreview(l.dest, e.currentTarget)
+                    }
+                    onMouseLeave={scheduleLinkClose}
+                    onClick={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      void (async () => {
+                        const target = await destinationTarget(pdf, l.dest);
+                        if (!target) return;
+                        const offset = await destinationOffset(
+                          pdf,
+                          target,
+                        ).catch(() => null);
+                        setHoverLink(null);
+                        if (primaryModifier(e) && onJumpSplit) {
+                          onJumpSplit(target.page, offset ?? undefined);
+                        } else {
+                          onJump(target.page, offset ?? undefined);
+                        }
+                      })().catch(() => {});
                     }}
                   />
-                )}
-              </div>
-            )}
-          </>
-        )}
+                ))}
+              {tool === "area" && (
+                <div
+                  className="area-layer"
+                  onPointerDown={areaStart}
+                  onPointerMove={areaMove}
+                  onPointerUp={areaEnd}
+                  onPointerCancel={() => {
+                    drawing.current = null;
+                    setDrag(null);
+                  }}
+                >
+                  {drag && (
+                    <div
+                      className="area-preview"
+                      style={{
+                        left: Math.min(drag[0], drag[2]),
+                        top: Math.min(drag[1], drag[3]),
+                        width: Math.abs(drag[2] - drag[0]),
+                        height: Math.abs(drag[3] - drag[1]),
+                      }}
+                    />
+                  )}
+                </div>
+              )}
+            </>
+          )}
+        </div>
         {!ready && (
           <div className="page-placeholder">{error || `第 ${number} 页`}</div>
         )}
       </div>
+      {tool === "select" && selectionMenu && (
+        <SelectionPopover
+          x={selectionMenu.x}
+          y={selectionMenu.y}
+          onHighlight={(color, openNotes) => {
+            onMark(
+              number,
+              selectionMenu.rects,
+              selectionMenu.quote,
+              "highlight",
+              color,
+              openNotes,
+            );
+            window.getSelection()?.removeAllRanges();
+            setSelectionMenu(null);
+          }}
+          onCopy={() => {
+            void navigator.clipboard
+              ?.writeText(selectionMenu.quote)
+              .catch(() => {});
+            window.getSelection()?.removeAllRanges();
+            setSelectionMenu(null);
+          }}
+        />
+      )}
+      {tool === "select" && hoverLink && (
+        <LinkPreview
+          pdf={pdf}
+          targetPage={hoverLink.targetPage}
+          offset={hoverLink.offset}
+          anchor={hoverLink.anchor}
+          containerWidth={clippedWidth}
+          containerHeight={clippedHeight}
+          onPointerEnter={() => {
+            if (linkCloseTimer.current) clearTimeout(linkCloseTimer.current);
+          }}
+          onPointerLeave={scheduleLinkClose}
+          onJump={() => {
+            setHoverLink(null);
+            onJump(hoverLink.targetPage, hoverLink.offset ?? undefined);
+          }}
+          onSplitJump={
+            onJumpSplit
+              ? () => {
+                  setHoverLink(null);
+                  onJumpSplit(
+                    hoverLink.targetPage,
+                    hoverLink.offset ?? undefined,
+                  );
+                }
+              : undefined
+          }
+        />
+      )}
       <span className="page-caption">{number}</span>
     </>
   );
@@ -407,7 +719,16 @@ function Page({
 const PageSlot = memo(
   function PageSlot(props: PageProps & { geometry: number }) {
     const size = pageSizeOf(props.pdf, props.number);
-    const scale = props.zoom || fitScale(props.width, size, props.rotation);
+    const scale = pageDisplayScale(
+      props.zoom,
+      props.fit,
+      props.width,
+      props.height,
+      size,
+      props.rotation,
+      props.marginCrop,
+    );
+    const dims = croppedDimensions(size, props.rotation, props.marginCrop);
     return (
       <div
         className={`page-wrap${props.active ? "" : " page-slot-placeholder"}`}
@@ -420,10 +741,8 @@ const PageSlot = memo(
             <div
               className="pdf-page"
               style={{
-                width:
-                  (props.rotation % 180 ? size.height : size.width) * scale,
-                height:
-                  (props.rotation % 180 ? size.width : size.height) * scale,
+                width: dims.visW * scale,
+                height: dims.visH * scale,
               }}
             >
               <div className="page-placeholder">第 {props.number} 页</div>
@@ -440,8 +759,11 @@ const PageSlot = memo(
     a.pdf === b.pdf &&
     a.number === b.number &&
     a.width === b.width &&
+    a.height === b.height &&
     a.zoom === b.zoom &&
+    a.fit === b.fit &&
     a.rotation === b.rotation &&
+    a.marginCrop === b.marginCrop &&
     a.geometry === b.geometry,
 );
 
@@ -466,12 +788,22 @@ type ReaderProps = InkProps & {
   labels: string[] | null;
   pageOffset: number;
   search: string;
+  activeSearchMatch?: {
+    page: number;
+    indexOnPage: number;
+    ticket?: number;
+  } | null;
+  spreadCover?: boolean;
+  onToggleSpreadCover?: () => void;
+  marginCrop?: MarginCrop;
+  onMarginCrop?: (crop?: MarginCrop) => void;
   jumpTicket: number;
   secondary?: boolean;
   keyboardZoomActive: boolean;
   onActivate: () => void;
   onPosition: (p: ReadingPosition) => void;
-  onNavigate: (page: number) => void;
+  onNavigate: (page: number, offset?: number) => void;
+  onJumpSplit?: (page: number, offset?: number) => void;
   onMark: PageProps["onMark"];
   onFocusMark: (id: string) => void;
 };
@@ -484,12 +816,18 @@ export default function Reader({
   labels,
   pageOffset,
   search,
+  activeSearchMatch,
+  spreadCover = false,
+  onToggleSpreadCover,
+  marginCrop,
+  onMarginCrop,
   jumpTicket,
   secondary,
   keyboardZoomActive,
   onActivate,
   onPosition,
   onNavigate,
+  onJumpSplit,
   onMark,
   onFocusMark,
   inkStrokes,
@@ -497,8 +835,12 @@ export default function Reader({
   onInkChange,
 }: ReaderProps) {
   const scroller = useRef<HTMLDivElement>(null);
+  const cropWrapRef = useRef<HTMLDivElement>(null);
+  const [cropOpen, setCropOpen] = useState(false);
   const pinch = useRef<{ scale: number; zoom: number } | null>(null);
-  const [width, setWidth] = useState(700);
+  const [viewportSize, setViewportSize] = useState({ width: 700, height: 800 });
+  const width = viewportSize.width;
+  const height = viewportSize.height;
   const measureRef = useRef<() => void>(() => {});
   const geometry = useSyncExternalStore(
     useCallback(
@@ -534,12 +876,19 @@ export default function Reader({
     let timer: ReturnType<typeof setTimeout> | undefined;
     let initial = true;
     const ro = new ResizeObserver((e) => {
-      const next = Math.round(e[0].contentRect.width);
+      const next = {
+        width: Math.round(e[0].contentRect.width),
+        height: Math.round(e[0].contentRect.height),
+      };
       if (timer) clearTimeout(timer);
+      const apply = () =>
+        setViewportSize((old) =>
+          old.width === next.width && old.height === next.height ? old : next,
+        );
       if (initial) {
         initial = false;
-        setWidth(next);
-      } else timer = setTimeout(() => setWidth(next), 100);
+        apply();
+      } else timer = setTimeout(apply, 100);
     });
     ro.observe(scroller.current);
     return () => {
@@ -551,10 +900,7 @@ export default function Reader({
     mode === "continuous"
       ? Array.from({ length: pdf.numPages }, (_, i) => i + 1)
       : mode === "spread"
-        ? [
-            position.page,
-            ...(position.page < pdf.numPages ? [position.page + 1] : []),
-          ]
+        ? spreadPages(position.page, pdf.numPages, spreadCover)
         : [position.page];
   const pageKey = mode === "continuous" ? "all" : pages.join(",");
   useEffect(() => {
@@ -578,7 +924,7 @@ export default function Reader({
     );
     root.querySelectorAll(".page-wrap").forEach((p) => observer.observe(p));
     return () => observer.disconnect();
-  }, [pdf, pageKey, mode, width]);
+  }, [pdf, pageKey, mode, width, position.fit === "page" ? height : 0]);
   useLayoutEffect(() => {
     const root = scroller.current;
     if (!root) return;
@@ -603,10 +949,21 @@ export default function Reader({
     jumpTicket,
     mode,
     width,
+    position.fit === "page" ? height : 0,
     position.zoom,
+    position.fit,
     position.rotation,
+    marginCrop,
     geometry,
   ]);
+  useEffect(() => {
+    if (!cropOpen) return;
+    const onPointerDown = (e: globalThis.PointerEvent) => {
+      if (!cropWrapRef.current?.contains(e.target as Node)) setCropOpen(false);
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    return () => document.removeEventListener("pointerdown", onPointerDown);
+  }, [cropOpen]);
   useEffect(
     () => () => {
       if (scrollTimer.current) clearTimeout(scrollTimer.current);
@@ -665,13 +1022,15 @@ export default function Reader({
     // Capture scrolling that has not reached the debounced position saver yet.
     measureScroll();
     const current = pos.current;
-    const scale =
-      current.zoom ||
-      fitScale(
-        mode === "spread" ? width / 2 : width,
-        pageSizeOf(pdf, current.page),
-        current.rotation,
-      );
+    const scale = pageDisplayScale(
+      current.zoom,
+      current.fit,
+      mode === "spread" ? width / 2 : width,
+      height,
+      pageSizeOf(pdf, current.page),
+      current.rotation,
+      marginCrop,
+    );
     const zoom = Math.min(
       3,
       Math.max(0.25, Math.round((scale + direction * 0.1) * 100) / 100),
@@ -680,7 +1039,12 @@ export default function Reader({
     if (zoom === current.zoom) return;
     zoomScrollLeft.current =
       ((scroller.current?.scrollLeft || 0) * zoom) / scale;
-    const next = { ...current, zoom };
+    const next: ReadingPosition = {
+      page: current.page,
+      offset: current.offset,
+      zoom,
+      rotation: current.rotation,
+    };
     pos.current = next;
     onPos.current(next);
   }
@@ -736,13 +1100,15 @@ export default function Reader({
         const current = pos.current;
         pinch.current = {
           scale,
-          zoom:
-            current.zoom ||
-            fitScale(
-              mode === "spread" ? width / 2 : width,
-              pageSizeOf(pdf, current.page),
-              current.rotation,
-            ),
+          zoom: pageDisplayScale(
+            current.zoom,
+            current.fit,
+            mode === "spread" ? width / 2 : width,
+            height,
+            pageSizeOf(pdf, current.page),
+            current.rotation,
+            marginCrop,
+          ),
         };
       } else if (pinch.current) {
         const zoom = Math.min(
@@ -757,7 +1123,12 @@ export default function Reader({
         if (Math.abs(zoom - pos.current.zoom) < 0.02) return;
         const previous = pos.current.zoom || pinch.current.zoom;
         zoomScrollLeft.current = ((root.scrollLeft || 0) * zoom) / previous;
-        const next = { ...pos.current, zoom };
+        const next: ReadingPosition = {
+          page: pos.current.page,
+          offset: pos.current.offset,
+          zoom,
+          rotation: pos.current.rotation,
+        };
         pos.current = next;
         onPos.current(next);
       }
@@ -773,7 +1144,9 @@ export default function Reader({
   });
   const zoomLabel = position.zoom
     ? `${Math.round(position.zoom * 100)}%`
-    : "适合宽度";
+    : position.fit === "page"
+      ? "适合整页"
+      : "适合宽度";
   return (
     <section
       className={`reader-pane ${secondary ? "secondary" : ""}`}
@@ -795,10 +1168,9 @@ export default function Reader({
           disabled={position.page <= 1}
           onClick={() =>
             onNavigate(
-              clampPage(
-                position.page - (mode === "spread" ? 2 : 1),
-                pdf.numPages,
-              ),
+              mode === "spread"
+                ? stepSpreadPage(position.page, -1, pdf.numPages, spreadCover)
+                : clampPage(position.page - 1, pdf.numPages),
             )
           }
         >
@@ -832,10 +1204,9 @@ export default function Reader({
           disabled={position.page >= pdf.numPages}
           onClick={() =>
             onNavigate(
-              clampPage(
-                position.page + (mode === "spread" ? 2 : 1),
-                pdf.numPages,
-              ),
+              mode === "spread"
+                ? stepSpreadPage(position.page, 1, pdf.numPages, spreadCover)
+                : clampPage(position.page + 1, pdf.numPages),
             )
           }
         >
@@ -853,7 +1224,14 @@ export default function Reader({
         <button
           className="zoom-button"
           title="点击适合宽度"
-          onClick={() => onPosition({ ...position, zoom: 0 })}
+          onClick={() =>
+            onPosition({
+              page: position.page,
+              offset: position.offset,
+              zoom: 0,
+              rotation: position.rotation,
+            })
+          }
         >
           {zoomLabel}
         </button>
@@ -866,12 +1244,48 @@ export default function Reader({
           <Plus size={15} />
         </button>
         <button
-          className="icon-button optional-tool"
+          className={`icon-button optional-tool ${!position.zoom && position.fit !== "page" ? "active" : ""}`}
           title="适合宽度"
-          onClick={() => onPosition({ ...position, zoom: 0 })}
+          onClick={() =>
+            onPosition({
+              page: position.page,
+              offset: position.offset,
+              zoom: 0,
+              rotation: position.rotation,
+            })
+          }
         >
           <Maximize size={15} />
         </button>
+        <button
+          className={`icon-button optional-tool ${!position.zoom && position.fit === "page" ? "active" : ""}`}
+          title="适合整页"
+          aria-label={secondary ? "对照适合整页" : "适合整页"}
+          onClick={() =>
+            onPosition({
+              page: position.page,
+              offset: position.offset,
+              zoom: 0,
+              rotation: position.rotation,
+              fit: "page",
+            })
+          }
+        >
+          <Minimize2 size={15} />
+        </button>
+        {mode === "spread" && onToggleSpreadCover && (
+          <button
+            className={`icon-button optional-tool ${spreadCover ? "active" : ""}`}
+            title="首页单独作为封面"
+            aria-label={
+              secondary ? "对照首页单独作为封面" : "首页单独作为封面"
+            }
+            aria-pressed={spreadCover}
+            onClick={onToggleSpreadCover}
+          >
+            <BookOpen size={15} />
+          </button>
+        )}
         <button
           className="icon-button optional-tool"
           title="旋转页面"
@@ -884,6 +1298,29 @@ export default function Reader({
         >
           <RotateCw size={15} />
         </button>
+        {onMarginCrop && (
+          <div className="crop-control-wrap" ref={cropWrapRef}>
+            <button
+              className={`icon-button optional-tool ${cropOpen || isCropped(marginCrop) ? "active" : ""}`}
+              title="裁切白边"
+              aria-label={secondary ? "对照裁切白边" : "裁切白边"}
+              aria-expanded={cropOpen}
+              onClick={() => setCropOpen((v) => !v)}
+            >
+              <Crop size={15} />
+            </button>
+            {cropOpen && (
+              <CropPopover
+                pdf={pdf}
+                currentPage={position.page}
+                rotation={position.rotation}
+                crop={marginCrop}
+                onChange={onMarginCrop}
+                onClose={() => setCropOpen(false)}
+              />
+            )}
+          </div>
+        )}
       </div>
       <div
         className={`reader-scroll mode-${mode}`}
@@ -897,8 +1334,11 @@ export default function Reader({
               pdf={pdf}
               number={n}
               width={mode === "spread" ? width / 2 : width}
+              height={height}
               zoom={position.zoom}
+              fit={position.fit}
               rotation={position.rotation}
+              marginCrop={marginCrop}
               active={active.has(n)}
               priority={n === position.page ? 0 : 1}
               geometry={geometry}
@@ -908,8 +1348,10 @@ export default function Reader({
               pen={pen}
               onInkChange={onInkChange}
               search={search}
+              activeSearchMatch={activeSearchMatch}
               onMark={onMark}
               onJump={onNavigate}
+              onJumpSplit={onJumpSplit}
               onFocusMark={onFocusMark}
             />
           ))}

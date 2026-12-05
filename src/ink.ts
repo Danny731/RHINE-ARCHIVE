@@ -1,4 +1,10 @@
 export type InkPoint = [number, number];
+export const INK_PRESET_COLORS = [
+  "#b44436",
+  "#2058b8",
+  "#2d7a4f",
+  "#222420",
+] as const;
 export type InkStroke = {
   id: string;
   page: number;
@@ -6,9 +12,10 @@ export type InkStroke = {
   width: number;
   points: InkPoint[];
   created: number;
+  opacity?: number;
 };
 export type InkChange = { added: InkStroke[]; removed: InkStroke[] };
-export type PenStyle = { color: string; width: number };
+export type PenStyle = { color: string; width: number; highlighter?: boolean };
 
 export function validateInk(
   value: unknown,
@@ -30,6 +37,8 @@ export function validateInk(
       !Number.isFinite(s.width) ||
       s.width < 0.25 ||
       s.width > 24 ||
+      (s.opacity !== undefined &&
+        (!Number.isFinite(s.opacity) || s.opacity < 0.1 || s.opacity > 1)) ||
       !Number.isFinite(s.created) ||
       !Array.isArray(s.points) ||
       !s.points.length ||
@@ -44,6 +53,41 @@ export function validateInk(
       throw new Error("备份中的手写笔迹无效");
     ids.add(s.id);
   }
+}
+
+export function smoothInkPoints(points: InkPoint[]): InkPoint[] {
+  if (points.length < 3) return points;
+  const result: InkPoint[] = [points[0]];
+  for (let i = 1; i < points.length - 1; i++) {
+    const prev = points[i - 1],
+      curr = points[i],
+      next = points[i + 1];
+    const ax = curr[0] - prev[0],
+      ay = curr[1] - prev[1];
+    const bx = next[0] - curr[0],
+      by = next[1] - curr[1];
+    const la = Math.hypot(ax, ay),
+      lb = Math.hypot(bx, by);
+    // Preserve sharp corners where the turn angle exceeds 90 degrees.
+    if (la > 0 && lb > 0 && (ax * bx + ay * by) / (la * lb) < 0) {
+      result.push(curr);
+    } else {
+      result.push([
+        0.2 * prev[0] + 0.6 * curr[0] + 0.2 * next[0],
+        0.2 * prev[1] + 0.6 * curr[1] + 0.2 * next[1],
+      ]);
+    }
+  }
+  result.push(points[points.length - 1]);
+  return result;
+}
+
+export function snapLineEnd(start: InkPoint, end: InkPoint): InkPoint {
+  const dx = end[0] - start[0],
+    dy = end[1] - start[1];
+  if (Math.abs(dy) <= Math.abs(dx) * 0.08) return [end[0], start[1]];
+  if (Math.abs(dx) <= Math.abs(dy) * 0.08) return [start[0], end[1]];
+  return end;
 }
 
 function distance(p: InkPoint, a: InkPoint, b: InkPoint) {

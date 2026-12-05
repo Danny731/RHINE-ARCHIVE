@@ -1,8 +1,15 @@
 import { useEffect, useRef, useState } from "react";
 import type { PDFDocumentProxy, PDFDocumentLoadingTask } from "pdfjs-dist";
 import type { Library } from "./model";
-import { cachedFile, desktop, readPdf } from "./storage";
-import { cachePageSizes, loadPdf, outlineOf, type Outline } from "./pdf";
+import { cachedFile, desktop } from "./storage";
+import {
+  cachePageSizes,
+  loadPdf,
+  outlineOf,
+  resolveDesktopPdfSource,
+  type Outline,
+  type PdfStreamSource,
+} from "./pdf";
 import { documentSignature } from "./toc/generate";
 import { identifyBook } from "./book-identity";
 import { readDemo } from "./demo";
@@ -105,21 +112,33 @@ export function useDocumentPool(
         return next;
       });
       void (async () => {
-        let bytes: Uint8Array;
+        let source: Uint8Array | PdfStreamSource;
+        let signature: string;
         if (book.source === "demo") {
-          bytes = await readDemo(book);
-        } else if (desktop && book.path) bytes = await readPdf(book.path);
-        else {
+          const bytes = await readDemo(book);
+          if (job.cancelled) return;
+          signature = await documentSignature(bytes);
+          source = bytes;
+        } else if (desktop && book.path) {
+          const resolved = await resolveDesktopPdfSource(
+            book.path,
+            documentSignature,
+          );
+          if (job.cancelled) return;
+          signature = resolved.signature;
+          source = resolved.source;
+        } else {
           const file = await cachedFile(book.id);
           if (!file) throw new Error("原文件不可用，请重新定位 PDF。");
           if (file.size > 512 * 1024 * 1024)
             throw new Error("当前版本支持 512 MB 以内的 PDF");
-          bytes = new Uint8Array(await file.arrayBuffer());
+          const bytes = new Uint8Array(await file.arrayBuffer());
+          if (job.cancelled) return;
+          signature = await documentSignature(bytes);
+          source = bytes;
         }
         if (job.cancelled) return;
-        const signature = await documentSignature(bytes);
-        if (job.cancelled) return;
-        const task = loadPdf(bytes);
+        const task = loadPdf(source);
         job.task = task;
         task.onPassword = (
           update: (password: string) => void,

@@ -1,6 +1,9 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { PDFDocumentProxy } from "pdfjs-dist";
 import {
+  ArrowDown,
+  ArrowUp,
+  ArrowUpDown,
   ChevronDown,
   ChevronRight,
   Download,
@@ -18,10 +21,14 @@ import type { Book } from "../model";
 import { destinationPage, type Outline } from "../pdf";
 import { exportText } from "../storage";
 import { EXPORT_PREFIX } from "../branding";
+import { ocrAvailable } from "../ocr";
 import { generateToc } from "../toc/generate";
 import {
   descendants,
   emptyToc,
+  insertTocNodeByPage,
+  moveTocNode,
+  sortTocNodesByPage,
   tocDepth,
   validateToc,
   TOC_VERSION,
@@ -79,6 +86,11 @@ export default function OutlinePanel({
   const [collapsed, setCollapsed] = useState(new Set<string>());
   const [nativeNodes, setNativeNodes] = useState<DisplayNode[]>([]);
   const [editing, setEditing] = useState<string | null>(null);
+  const [canOcr, setCanOcr] = useState(false);
+  const [useOcr, setUseOcr] = useState(true);
+  useEffect(() => {
+    void ocrAvailable().then(setCanOcr);
+  }, []);
   useEffect(() => {
     onEditingChange?.(!!editing);
     return () => onEditingChange?.(false);
@@ -309,7 +321,9 @@ export default function OutlinePanel({
       sourcePage: target.page,
       manuallyEdited: true,
     };
-    draft.nodes.push(node);
+    const nextOffsets = new Map(offsets);
+    nextOffsets.set(node.id, position.offset);
+    draft.nodes = insertTocNodeByPage(draft.nodes, node, nextOffsets);
     storeDraft(draft);
     setEditing(node.id);
     setEditTitle(node.title);
@@ -389,6 +403,20 @@ export default function OutlinePanel({
     storeDraft(draft);
     setEditing(null);
   }
+  function moveEditing(direction: -1 | 1) {
+    if (!editing || !book.tocDraft) return;
+    const draft = cloneToc(book.tocDraft);
+    const moved = moveTocNode(draft.nodes, editing, direction);
+    if (moved === draft.nodes) return;
+    draft.nodes = moved;
+    storeDraft(draft);
+  }
+  function sortDraftByPage() {
+    const draft = editableDraft();
+    draft.nodes = sortTocNodesByPage(draft.nodes, offsets);
+    storeDraft(draft);
+    notify("已按页码顺序整理目录草稿");
+  }
   function saveDraft() {
     if (!book.tocDraft?.nodes.length) return;
     validateToc(book.tocDraft, book.pages);
@@ -433,6 +461,7 @@ export default function OutlinePanel({
           labels,
           pageOffset: book.pageOffset,
           documentSignature: signature,
+          useOcr: canOcr && useOcr,
         },
         controller.signal,
         setProgress,
@@ -557,6 +586,17 @@ export default function OutlinePanel({
     editing && book.tocDraft
       ? descendants(book.tocDraft.nodes, editing)
       : new Set<string>();
+  const editingNode = editing
+    ? book.tocDraft?.nodes.find((n) => n.id === editing)
+    : undefined;
+  const editingSiblings = editingNode
+    ? (book.tocDraft?.nodes || []).filter(
+        (n) => n.parentId === editingNode.parentId,
+      )
+    : [];
+  const editingIndex = editingNode
+    ? editingSiblings.findIndex((n) => n.id === editingNode.id)
+    : -1;
   return (
     <section className="toc-panel" aria-label="教材目录">
       <div className="toc-scroll" ref={listRef}>
@@ -605,6 +645,17 @@ export default function OutlinePanel({
           >
             <Plus size={16} />
           </button>
+          {source === "custom" && custom && custom.nodes.length > 1 && !stale && (
+            <button
+              className="icon-button"
+              title="按页码排序目录"
+              aria-label="按页码排序目录"
+              disabled={!!progress}
+              onClick={sortDraftByPage}
+            >
+              <ArrowUpDown size={14} />
+            </button>
+          )}
           {source === "custom" && custom && (
             <button
               className="icon-button"
@@ -804,6 +855,28 @@ export default function OutlinePanel({
             >
               <Trash2 size={14} />
             </button>
+            <button
+              type="button"
+              className="icon-button"
+              title="上移章节"
+              aria-label="上移章节"
+              disabled={editingIndex <= 0}
+              onClick={() => moveEditing(-1)}
+            >
+              <ArrowUp size={14} />
+            </button>
+            <button
+              type="button"
+              className="icon-button"
+              title="下移章节"
+              aria-label="下移章节"
+              disabled={
+                editingIndex < 0 || editingIndex >= editingSiblings.length - 1
+              }
+              onClick={() => moveEditing(1)}
+            >
+              <ArrowDown size={14} />
+            </button>
             <button className="small-primary" type="submit">
               应用修改
             </button>
@@ -868,6 +941,16 @@ export default function OutlinePanel({
                 </label>
                 <span>页</span>
               </div>
+            )}
+            {canOcr && (
+              <label className="toc-ocr-option">
+                <input
+                  type="checkbox"
+                  checked={useOcr}
+                  onChange={(e) => setUseOcr(e.target.checked)}
+                />
+                对无文字扫描页启用系统离线 OCR（macOS Vision / Windows OCR）
+              </label>
             )}
             <p className="toc-setup-note">
               会读取正文核对实际页码。扫描图片暂需
